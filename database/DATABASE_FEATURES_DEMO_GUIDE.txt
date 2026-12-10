@@ -1,0 +1,365 @@
+================================================================================
+LAGUNAFINDS — DATABASE FEATURES & STEP-BY-STEP DEMO GUIDE
+(Views, Triggers, Stored Procedures, and Exception Handling)
+================================================================================
+
+Migration File to Import:
+  C:\xampp\htdocs\LAGUNAFINDS-BACKEND\database\007_views_triggers_procedures.sql
+
+IMPORTANT FIRST STEP (BEFORE RUNNING THE WEBSITE OR DEMO):
+  1. Open XAMPP Control Panel and start Apache and MySQL.
+  2. Open phpMyAdmin: http://localhost/phpmyadmin
+  3. Click the `lagunafinds` database on the left sidebar.
+  4. Click the "Import" tab at the top.
+  5. Choose:
+       C:\xampp\htdocs\LAGUNAFINDS-BACKEND\database\007_views_triggers_procedures.sql
+  6. Click "Import" / "Go" at the bottom.
+  7. Confirm that `lagunafinds` now shows:
+       - Views (4)
+       - Triggers (5 — visible under each table's "Triggers" tab)
+       - Routines / Stored Procedures (4)
+
+
+================================================================================
+PART 1: VIEWS (4 VIRTUAL TABLES)
+================================================================================
+
+WHAT IS A VIEW?
+A View is a saved SELECT query that acts like a virtual table. Instead of
+repeating long 4-table or 5-table JOIN queries inside PHP over and over again,
+the database stores the clean combined query once, and our PHP APIs simply run
+"SELECT * FROM vw_...".
+
+Views implemented in LagunaFinds:
+
+1. vw_product_catalog
+   - What it combines:
+       products + product_images (primary photo) + categories + municipalities
+       + users (seller shop name) + reviews (average rating & review count)
+   - Filter built in:
+       Only shows active, non-deleted products (is_active = 1, deleted_at IS NULL).
+   - Where it is used in our system:
+       `src/api/catalog.php` — powers the Storefront Catalog, Homepage Featured
+       Products, search, filters, and sorting.
+   - Why it is useful:
+       Keeps product listing queries short, consistent, and automatically hides
+       soft-deleted or inactive items.
+
+2. vw_low_stock_products
+   - What it combines:
+       products + municipalities + users (seller/shop name)
+   - Filter built in:
+       Only shows active products with stock <= 5, plus a computed column
+       `stock_status` ('Out of Stock' if 0, otherwise 'Low Stock').
+   - Where it is used in our system:
+       `src/api/admin.php` — powers the "Low-Stock Alerts" section on the
+       Admin Dashboard.
+   - Why it is useful:
+       Gives admins an instant real-time inventory watchlist with a single query.
+
+3. vw_municipality_sales
+   - What it combines:
+       municipalities + products + order_items + orders (excluding cancelled)
+   - What it calculates:
+       For each of the 29 Laguna municipalities: product_count, order_count,
+       units_sold, and total sales revenue.
+   - Where it is used in our system:
+       `src/api/admin.php` — powers the "Top Municipalities" bar chart on the
+       Admin Dashboard.
+   - Why it is useful:
+       Centralizes sales analytics inside MySQL so charts and reports always
+       exclude cancelled orders consistently.
+
+4. vw_rider_delivery_summary
+   - What it combines:
+       deliveries + orders + users (buyer) + users (rider)
+   - What it shows:
+       Delivery status, order status, contact details, delivery address,
+       delivery fee, order total, assigned/delivered timestamps, and proof photo.
+   - Where it is used in our system:
+       `src/api/deliveries.php` — powers Rider Dashboard (Active Deliveries),
+       Available Orders Queue, and Completed Delivery History.
+   - Why it is useful:
+       Replaced three duplicated 4-table JOIN queries in `deliveries.php` with
+       clean single-table reads from one view.
+
+
+================================================================================
+PART 2: TRIGGERS (5 AUTOMATIC DATABASE RULES)
+================================================================================
+
+WHAT IS A TRIGGER?
+A Trigger is SQL code that MySQL runs AUTOMATICALLY whenever a row is inserted,
+updated, or deleted on a table — even if someone edits the database directly
+from phpMyAdmin. It guarantees business rules can never be skipped.
+
+Triggers implemented in LagunaFinds:
+
+1. trg_product_before_insert_validate  (BEFORE INSERT ON products)
+   - What it does:
+       Blocks saving any new product if its name is blank or its price <= 0
+       using SIGNAL SQLSTATE '45000'.
+   - Why it is useful:
+       Prevents invalid PHP/0-peso products from ever entering the database.
+
+2. trg_product_before_update_validate  (BEFORE UPDATE ON products)
+   - What it does:
+       Same data-integrity guard whenever an existing product is edited.
+   - Why it is useful:
+       Prevents accidental zero or negative pricing during edits.
+
+3. trg_order_voucher_after_insert      (AFTER INSERT ON orders)
+   - What it does:
+       Whenever a new order is saved with a `voucher_id`, automatically runs:
+         UPDATE vouchers SET used_count = used_count + 1 WHERE id = NEW.voucher_id;
+   - Where it works in our system:
+       Fires automatically during Buyer Checkout when a promo code is applied.
+   - Why it is useful:
+       Guarantees voucher usage counts stay accurate without manual PHP updates.
+
+4. trg_order_item_after_insert         (AFTER INSERT ON order_items)
+   - What it does:
+       Every time an item is added to an order:
+         a) Locks the product row and checks stock >= quantity (raises error if not).
+         b) Automatically deducts `products.stock = stock - NEW.quantity`.
+         c) Automatically inserts a notification for the seller if stock drops to:
+              - 0      -> "Out of Stock — Restock Needed"
+              - 1 to 5 -> "Low Stock Alert (X left)"
+   - Where it works in our system:
+       Fires automatically during Buyer Checkout (`orders.php` -> `sp_place_order`).
+       The Seller sees the silent bottom-right restock toast and bell alert.
+   - Why it is useful:
+       Inventory deduction and low-stock notifications happen automatically at
+       the database level every time a sale occurs.
+
+5. trg_order_cancelled_restock         (AFTER UPDATE ON orders)
+   - What it does:
+       Whenever an order's status changes from a non-cancelled status to
+       'cancelled', automatically returns every item's quantity back to
+       `products.stock`.
+   - Where it works in our system:
+       Fires automatically when a Buyer clicks "Cancel Order" in My Transactions.
+   - Why it is useful:
+       Prevents "lost inventory" — cancelled orders immediately restock the
+       seller's store automatically.
+
+
+================================================================================
+PART 3: STORED PROCEDURES (4 ATOMIC MULTI-STEP OPERATIONS)
+================================================================================
+
+WHAT IS A STORED PROCEDURE?
+A Stored Procedure is a reusable multi-step function saved inside MySQL.
+In LagunaFinds, each Stored Procedure wraps multiple related SQL operations in
+a TRANSACTION (START TRANSACTION ... COMMIT) so that either ALL steps succeed
+together, or ALL steps roll back together if anything fails.
+
+Stored Procedures implemented in LagunaFinds:
+
+1. sp_place_order(...)
+   - Used in: `src/api/orders.php` (POST / Checkout)
+   - What it does atomically:
+       1) Verifies the buyer's `cart_items` is not empty.
+       2) Locks every product row (`FOR UPDATE`), checks active status & stock,
+          and calculates the authoritative subtotal from database prices.
+       3) Validates any optional promo code (active, not expired, usage limit,
+          minimum spend) and calculates discount & final total.
+       4) Inserts the `orders` row (fires `trg_order_voucher_after_insert`).
+       5) Inserts each `order_items` row (fires `trg_order_item_after_insert`
+          to deduct stock and create low-stock seller alerts).
+       6) Creates an unassigned `deliveries` row if fulfillment is `rider`.
+       7) Clears the buyer's `cart_items` and purges any sold-out products.
+       8) Creates buyer confirmation and seller new-order notifications.
+       9) Commits everything and returns the new order summary.
+
+2. sp_cancel_order(p_order_id, p_buyer_id)
+   - Used in: `src/api/orders.php` (PUT / Buyer-only Cancel Order button in
+              `pages/users/userTransactions.html`)
+   - What it does atomically:
+       1) Locks the order row (`FOR UPDATE`).
+       2) Checks the order exists and belongs to `p_buyer_id`.
+       3) Allows cancellation ONLY if status is `pending` or `confirmed`.
+          Blocks cancelling `packed`, `out_for_delivery`, `delivered`, or
+          already `cancelled` orders.
+       4) Sets `orders.status = 'cancelled'` (which automatically fires
+          `trg_order_cancelled_restock` to return stock to `products`).
+       5) Removes the unassigned delivery queue entry if it wasn't picked up.
+       6) Notifies the buyer and sellers that the order was cancelled.
+
+3. sp_claim_delivery(p_order_id, p_rider_id)
+   - Used in: `src/api/deliveries.php` (POST action = 'claim' / Rider Accept button)
+   - What it does atomically:
+       1) Locks the rider row and verifies the rider is active AND switched ONLINE.
+       2) Locks the delivery row and verifies the order is not cancelled and not
+          already claimed by another rider (prevents double-claiming race conditions).
+       3) Assigns the rider to the delivery and notifies the buyer.
+
+4. sp_restock_product(p_product_id, p_seller_id, p_add_qty)
+   - Used in: `src/api/products.php` (PUT action = 'restock')
+   - What it does atomically:
+       1) Validates `p_add_qty > 0`.
+       2) Locks the product row and verifies it belongs to `p_seller_id`.
+       3) Safely adds stock, marks the product active, and returns the new count.
+
+
+================================================================================
+PART 4: EXCEPTION HANDLING (2 LAYERS — MYSQL + PHP PDO)
+================================================================================
+
+WHAT IS EXCEPTION HANDLING?
+Exception handling ensures that when an error happens (insufficient stock,
+invalid price, offline rider trying to claim an order, cancelling a delivered
+order, duplicate username/email, etc.), the system:
+  - NEVER saves half-finished/corrupted data (automatic ROLLBACK), and
+  - NEVER crashes with ugly raw SQL stack traces (returns a clean error message).
+
+Layer 1 — Inside MySQL (Stored Procedures & Triggers):
+  - Every Stored Procedure has:
+      DECLARE EXIT HANDLER FOR SQLEXCEPTION
+      BEGIN
+        ROLLBACK;
+        RESIGNAL;
+      END;
+    If ANY SQL error occurs midway through checkout, cancellation, claiming, or
+    restocking, MySQL automatically rolls back every change and passes the exact
+    error back to PHP.
+  - Business rules raise custom exceptions using:
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '...';
+
+Layer 2 — Inside PHP (`src/config/config.php` -> `handle_db_exception()`):
+  - PDO is configured with `PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION`.
+  - Our centralized `handle_db_exception(PDOException $e)` inspects SQLSTATE:
+      * SQLSTATE '45000' -> Returns HTTP 400 with the exact friendly business
+        message raised by MySQL (shown directly in the website alert/toast).
+      * SQLSTATE '23000' -> Returns HTTP 409 for duplicate/foreign-key errors.
+      * Other DB errors  -> Logs internally and returns a safe HTTP 500 JSON
+        error without leaking database structure or credentials.
+
+
+================================================================================
+PART 5: STEP-BY-STEP LIVE DEMO SCRIPT (5 MINUTES)
+================================================================================
+
+PREPARATION:
+  - Have 2 browser tabs open:
+      Tab 1: LagunaFinds Website (http://localhost/LAGUNAFINDS-FRONTEND/)
+      Tab 2: phpMyAdmin -> `lagunafinds` database (SQL tab ready)
+
+--------------------------------------------------------------------------------
+DEMO STEP 1: SHOW VIEWS IN PHPMYADMIN & LIVE ON THE WEBSITE (1 min)
+--------------------------------------------------------------------------------
+1. In phpMyAdmin -> SQL tab, run:
+     SELECT id, name, municipality_name, category, price, stock, avg_rating
+     FROM vw_product_catalog;
+
+     SELECT name, product_count, order_count, units_sold, sales
+     FROM vw_municipality_sales
+     WHERE product_count > 0 OR sales > 0;
+
+     SELECT * FROM vw_low_stock_products;
+
+2. Explain:
+   "Instead of writing 5-table JOINs inside PHP, our Catalog page queries
+   `vw_product_catalog`, our Admin Top Municipalities chart queries
+   `vw_municipality_sales`, and our Admin Low-Stock Alerts query
+   `vw_low_stock_products`."
+3. Switch to Tab 1 -> open the Catalog page and Admin Dashboard to show the
+   exact same live numbers.
+
+--------------------------------------------------------------------------------
+DEMO STEP 2: SHOW STORED PROCEDURE + TRIGGERS DURING CHECKOUT (1.5 min)
+--------------------------------------------------------------------------------
+1. First, check a product's current stock (e.g., stock = 6) in phpMyAdmin or
+   the Catalog.
+2. Log in as Buyer (`buyer` / `demo1234`), add 2 units of that product to cart,
+   optionally apply a promo code (e.g. `LAGUNA10`), and click PLACE ORDER.
+3. Explain what just ran in ONE atomic database call:
+   - `orders.php` called `CALL sp_place_order(...)`.
+   - `trg_order_voucher_after_insert` automatically incremented `vouchers.used_count`.
+   - `trg_order_item_after_insert` automatically deducted `products.stock` (6 -> 4)
+     AND automatically inserted a "Low Stock Alert (4 left)" notification because
+     stock is now <= 5.
+   - The cart was cleared automatically.
+4. Log in as Seller (`seller` / `demo1234`) -> show the Seller Dashboard:
+   - The silent bottom-right restock toast appears automatically for the
+     low-stock item, and the notification bell shows the trigger-generated alert!
+
+--------------------------------------------------------------------------------
+DEMO STEP 3: SHOW BUYER CANCEL ORDER + AUTO-RESTOCK TRIGGER (1 min)
+--------------------------------------------------------------------------------
+1. Log in as Buyer (`buyer` / `demo1234`).
+2. Click the Avatar Dropdown (top-right) -> "My Transactions".
+3. On the newly placed `Pending` order, click the red **"Cancel Order"** button
+   and confirm.
+4. Explain what just happened:
+   - `orders.php` called `CALL sp_cancel_order(order_id, buyer_id)`.
+   - Updating `orders.status = 'cancelled'` automatically fired
+     `trg_order_cancelled_restock`, which returned the 2 units back to
+     `products.stock` (4 -> 6)!
+5. Refresh the product in Catalog or phpMyAdmin (`SELECT id, name, stock FROM products;`)
+   to prove the stock jumped back up automatically!
+
+--------------------------------------------------------------------------------
+DEMO STEP 4: SHOW RIDER STORED PROCEDURE + EXCEPTION HANDLING (1 min)
+--------------------------------------------------------------------------------
+1. Log in as Rider (`rider` / `demo1234`).
+2. On the Rider Dashboard, toggle the Availability switch to **OFFLINE**.
+3. Open Avatar Dropdown -> **Available Orders** -> try clicking **Accept Delivery**.
+4. Point to the alert message:
+   "Switch your availability to ONLINE before claiming deliveries."
+5. Explain:
+   "That error came directly from MySQL `sp_claim_delivery` via
+   `SIGNAL SQLSTATE '45000'`. The procedure executed `ROLLBACK`, and our PHP
+   PDO exception handler (`handle_db_exception`) caught SQLSTATE 45000 and
+   displayed the clean message to the user."
+6. Switch back to **ONLINE** and click **Accept Delivery** -> succeeds cleanly!
+
+--------------------------------------------------------------------------------
+DEMO STEP 5: SHOW DATABASE-LEVEL EXCEPTION HANDLING IN PHPMYADMIN (30 sec)
+--------------------------------------------------------------------------------
+In phpMyAdmin -> SQL tab, run ONE or TWO quick negative tests to prove rules
+are enforced inside MySQL itself (not just JavaScript):
+
+  Test A (Trigger rejects invalid price = 0):
+    UPDATE products SET price = 0 WHERE id = 1;
+    -> Result: #1644 - Product price must be greater than zero.
+
+  Test B (Stored Procedure rejects cancelling an already delivered order):
+    -- Replace 1 with an order id whose status is 'delivered' and its buyer_id
+    CALL sp_cancel_order(1, 3);
+    -> Result: #1644 - Cannot cancel order ... because it is already delivered.
+
+  Test C (Stored Procedure rejects negative restock):
+    CALL sp_restock_product(1, 2, -5);
+    -> Result: #1644 - Restock quantity must be greater than zero.
+
+
+================================================================================
+PART 6: QUICK PANEL Q&A CHEAT SHEET
+================================================================================
+
+Q: Why put stock deduction in a Trigger instead of PHP?
+A: Because a Trigger guarantees stock is ALWAYS updated whenever an `order_items`
+   row is inserted — even if another module, script, or admin tool inserts an
+   order. Likewise, `trg_order_cancelled_restock` guarantees stock is ALWAYS
+   returned when an order is cancelled.
+
+Q: Why use a Stored Procedure for checkout (`sp_place_order`)?
+A: Checkout touches 6 tables (`products`, `vouchers`, `orders`, `order_items`,
+   `deliveries`, `cart_items`, `notifications`). Wrapping them in a single
+   MySQL transaction with `FOR UPDATE` row locks and an `EXIT HANDLER FOR
+   SQLEXCEPTION` prevents overselling and guarantees no half-created orders
+   if an error occurs midway.
+
+Q: How do MySQL exceptions reach the frontend safely?
+A: MySQL raises `SIGNAL SQLSTATE '45000'` with a human-readable message.
+   PHP catches `PDOException` in `config.php` (`handle_db_exception`), checks
+   for SQLSTATE `'45000'`, and returns clean JSON with HTTP 400 — while hiding
+   any internal SQL errors behind a safe HTTP 500 message.
+
+Q: Why can only Buyers cancel orders via `sp_cancel_order`?
+A: Because Buyers own the purchase decision before packing (`pending` or
+   `confirmed`). Admins do not buy products, and once an order is `packed`,
+   `out_for_delivery`, or `delivered`, `sp_cancel_order` blocks cancellation
+   to protect sellers and riders.
+================================================================================
