@@ -41,10 +41,18 @@ function handle_db_exception(PDOException $e): never {
         ], 500);
     }
 
-    error_log('[LagunaFinds DB Error] ' . $e->getMessage());
+    error_log('[LagunaFinds DB Error] [' . $sqlState . '/' . $driverCode . '] ' . $e->getMessage());
+    $hint = match ($driverCode) {
+        1045 => 'Database authentication failed. Check DB_USER and DB_PASS environment variables.',
+        1049 => 'Unknown database "' . DB_NAME . '". Make sure DB_NAME matches the imported schema (lagunafinds).',
+        2002 => 'Cannot reach database host ' . DB_HOST . ':' . DB_PORT . '. Check DB_HOST and DB_PORT.',
+        3159 => 'Database requires SSL. Set DB_SSL=1 in environment variables.',
+        1146 => 'Database table or view is missing. Import lagunafinds_normalized_schema.sql and 007_views_triggers_procedures.sql.',
+        default => 'Database error (' . ($sqlState ?: 'DB') . '/' . $driverCode . '). Check Render Logs for details.',
+    };
     json_out([
         'ok'    => false,
-        'error' => 'Database error. Make sure MySQL is running and lagunafinds schema is imported.',
+        'error' => $hint,
     ], 500);
 }
 
@@ -84,13 +92,28 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
     exit;
 }
 
-// Reads Render/cloud environment variables when deployed; falls back to local XAMPP defaults
-define('DB_HOST', getenv('DB_HOST') ?: '127.0.0.1');
-define('DB_PORT', (int)(getenv('DB_PORT') ?: 3306));
-define('DB_NAME', getenv('DB_NAME') ?: 'lagunafinds');
-define('DB_USER', getenv('DB_USER') ?: 'root');
-define('DB_PASS', getenv('DB_PASS') !== false ? (string)getenv('DB_PASS') : '');
-define('DB_SSL',  in_array(strtolower((string)(getenv('DB_SSL') ?: '')), ['1', 'true', 'yes', 'required'], true));
+// Reads Render/cloud environment variables (supports separate DB_* vars OR DATABASE_URL / MYSQL_URL)
+// Falls back to local XAMPP defaults when unset.
+$dbUrlRaw = getenv('DATABASE_URL') ?: getenv('MYSQL_URL') ?: '';
+$parsedUrl = $dbUrlRaw !== '' ? (parse_url($dbUrlRaw) ?: []) : [];
+
+$resolvedHost = getenv('DB_HOST') ?: ($parsedUrl['host'] ?? '127.0.0.1');
+$resolvedPort = (int)(getenv('DB_PORT') ?: ($parsedUrl['port'] ?? 3306));
+$resolvedName = getenv('DB_NAME') ?: (isset($parsedUrl['path']) ? ltrim((string)$parsedUrl['path'], '/') : 'lagunafinds');
+$resolvedUser = getenv('DB_USER') ?: (isset($parsedUrl['user']) ? urldecode((string)$parsedUrl['user']) : 'root');
+$resolvedPass = getenv('DB_PASS') !== false
+    ? (string)getenv('DB_PASS')
+    : (isset($parsedUrl['pass']) ? urldecode((string)$parsedUrl['pass']) : '');
+$sslEnv       = strtolower((string)(getenv('DB_SSL') ?: ''));
+$isAivenHost  = str_ends_with(strtolower($resolvedHost), '.aivencloud.com');
+$resolvedSsl  = $isAivenHost || in_array($sslEnv, ['1', 'true', 'yes', 'required'], true);
+
+define('DB_HOST', trim($resolvedHost));
+define('DB_PORT', $resolvedPort);
+define('DB_NAME', trim($resolvedName) ?: 'lagunafinds');
+define('DB_USER', trim($resolvedUser));
+define('DB_PASS', $resolvedPass);
+define('DB_SSL',  $resolvedSsl);
 
 // Role IDs matching `roles` table
 const ROLE_ADMIN  = 1;
@@ -145,11 +168,23 @@ function db(): PDO {
             PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
             PDO::ATTR_EMULATE_PREPARES   => false,
+            PDO::ATTR_TIMEOUT            => 10,
         ];
-        if (DB_SSL && defined('PDO::MYSQL_ATTR_SSL_CA')) {
-            $caPath = getenv('DB_SSL_CA') ?: '/etc/ssl/certs/ca-certificates.crt';
-            if (is_file($caPath)) {
+        if (DB_SSL) {
+            $caPem  = trim((string)(getenv('DB_SSL_CA_CERT') ?: ''));
+            $caPath = trim((string)(getenv('DB_SSL_CA') ?: ''));
+            if ($caPem !== '') {
+                $tmpCa = sys_get_temp_dir() . '/lagunafinds-db-ca.pem';
+                if (!is_file($tmpCa)) {
+                    @file_put_contents($tmpCa, str_replace('\n', "\n", $caPem));
+                }
+                $caPath = $tmpCa;
+            }
+            if ($caPath !== '' && is_file($caPath) && defined('PDO::MYSQL_ATTR_SSL_CA')) {
                 $opts[PDO::MYSQL_ATTR_SSL_CA] = $caPath;
+            } elseif (defined('PDO::MYSQL_ATTR_SSL_CIPHER')) {
+                // Initiates TLS without failing against Aiven's self-signed Project CA
+                $opts[PDO::MYSQL_ATTR_SSL_CIPHER] = 'DEFAULT';
             }
             if (defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')) {
                 $opts[PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = false;
