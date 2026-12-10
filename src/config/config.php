@@ -42,13 +42,14 @@ function handle_db_exception(PDOException $e): never {
     }
 
     error_log('[LagunaFinds DB Error] [' . $sqlState . '/' . $driverCode . '] ' . $e->getMessage());
+    $safeDetail = DB_PASS !== '' ? str_replace(DB_PASS, '***', $e->getMessage()) : $e->getMessage();
     $hint = match ($driverCode) {
-        1045 => 'Database authentication failed. Check DB_USER and DB_PASS environment variables.',
+        1045 => 'Database authentication failed (' . $safeDetail . ') [user=' . DB_USER . ', host=' . DB_HOST . ':' . DB_PORT . ', ssl=' . (DB_SSL ? 'on' : 'off') . ', pass_len=' . strlen(DB_PASS) . '].',
         1049 => 'Unknown database "' . DB_NAME . '". Make sure DB_NAME matches the imported schema (lagunafinds).',
         2002 => 'Cannot reach database host ' . DB_HOST . ':' . DB_PORT . '. Check DB_HOST and DB_PORT.',
         3159 => 'Database requires SSL. Set DB_SSL=1 in environment variables.',
         1146 => 'Database table or view is missing. Import lagunafinds_normalized_schema.sql and 007_views_triggers_procedures.sql.',
-        default => 'Database error (' . ($sqlState ?: 'DB') . '/' . $driverCode . '). Check Render Logs for details.',
+        default => 'Database error (' . ($sqlState ?: 'DB') . '/' . $driverCode . '): ' . $safeDetail,
     };
     json_out([
         'ok'    => false,
@@ -92,20 +93,32 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
     exit;
 }
 
+// Helper: read env var reliably across getenv(), $_SERVER, and $_ENV
+function env_val(string ...$keys): ?string {
+    foreach ($keys as $k) {
+        $v = getenv($k);
+        if ($v !== false && $v !== '') return (string)$v;
+        if (isset($_SERVER[$k]) && $_SERVER[$k] !== '') return (string)$_SERVER[$k];
+        if (isset($_ENV[$k]) && $_ENV[$k] !== '') return (string)$_ENV[$k];
+    }
+    return null;
+}
+
 // Reads Render/cloud environment variables (supports separate DB_* vars OR DATABASE_URL / MYSQL_URL)
 // Falls back to local XAMPP defaults when unset.
-$dbUrlRaw = getenv('DATABASE_URL') ?: getenv('MYSQL_URL') ?: '';
+$dbUrlRaw = env_val('DATABASE_URL', 'MYSQL_URL') ?? '';
 $parsedUrl = $dbUrlRaw !== '' ? (parse_url($dbUrlRaw) ?: []) : [];
 
-$resolvedHost = getenv('DB_HOST') ?: ($parsedUrl['host'] ?? '127.0.0.1');
-$resolvedPort = (int)(getenv('DB_PORT') ?: ($parsedUrl['port'] ?? 3306));
-$resolvedName = getenv('DB_NAME') ?: (isset($parsedUrl['path']) ? ltrim((string)$parsedUrl['path'], '/') : 'lagunafinds');
-$resolvedUser = getenv('DB_USER') ?: (isset($parsedUrl['user']) ? urldecode((string)$parsedUrl['user']) : 'root');
-$resolvedPass = getenv('DB_PASS') !== false
-    ? (string)getenv('DB_PASS')
+$resolvedHost = env_val('DB_HOST') ?? ($parsedUrl['host'] ?? '127.0.0.1');
+$resolvedPort = (int)(env_val('DB_PORT') ?? ($parsedUrl['port'] ?? 3306));
+$resolvedName = env_val('DB_NAME') ?? (isset($parsedUrl['path']) ? ltrim((string)$parsedUrl['path'], '/') : 'lagunafinds');
+$resolvedUser = env_val('DB_USER', 'DB_USERNAME') ?? (isset($parsedUrl['user']) ? urldecode((string)$parsedUrl['user']) : 'root');
+$envPass      = env_val('DB_PASS', 'DB_PASSWORD');
+$resolvedPass = $envPass !== null
+    ? trim($envPass)
     : (isset($parsedUrl['pass']) ? urldecode((string)$parsedUrl['pass']) : '');
-$sslEnv       = strtolower((string)(getenv('DB_SSL') ?: ''));
-$isAivenHost  = str_ends_with(strtolower($resolvedHost), '.aivencloud.com');
+$sslEnv       = strtolower(env_val('DB_SSL') ?? '');
+$isAivenHost  = str_ends_with(strtolower(trim($resolvedHost)), '.aivencloud.com');
 $resolvedSsl  = $isAivenHost || in_array($sslEnv, ['1', 'true', 'yes', 'required'], true);
 
 define('DB_HOST', trim($resolvedHost));
@@ -171,8 +184,8 @@ function db(): PDO {
             PDO::ATTR_TIMEOUT            => 10,
         ];
         if (DB_SSL) {
-            $caPem  = trim((string)(getenv('DB_SSL_CA_CERT') ?: ''));
-            $caPath = trim((string)(getenv('DB_SSL_CA') ?: ''));
+            $caPem  = trim(env_val('DB_SSL_CA_CERT') ?? '');
+            $caPath = trim(env_val('DB_SSL_CA') ?? '');
             if ($caPem !== '') {
                 $tmpCa = sys_get_temp_dir() . '/lagunafinds-db-ca.pem';
                 if (!is_file($tmpCa)) {
@@ -180,11 +193,11 @@ function db(): PDO {
                 }
                 $caPath = $tmpCa;
             }
-            if ($caPath !== '' && is_file($caPath) && defined('PDO::MYSQL_ATTR_SSL_CA')) {
+            if ($caPath === '' && is_file('/etc/ssl/certs/ca-certificates.crt')) {
+                $caPath = '/etc/ssl/certs/ca-certificates.crt';
+            }
+            if ($caPath !== '' && defined('PDO::MYSQL_ATTR_SSL_CA')) {
                 $opts[PDO::MYSQL_ATTR_SSL_CA] = $caPath;
-            } elseif (defined('PDO::MYSQL_ATTR_SSL_CIPHER')) {
-                // Initiates TLS without failing against Aiven's self-signed Project CA
-                $opts[PDO::MYSQL_ATTR_SSL_CIPHER] = 'DEFAULT';
             }
             if (defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')) {
                 $opts[PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = false;
