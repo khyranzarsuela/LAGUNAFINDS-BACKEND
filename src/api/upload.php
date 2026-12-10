@@ -52,10 +52,16 @@ if (!move_uploaded_file($file['tmp_name'], $destPath)) {
     json_err('Failed to save uploaded image.', 500);
 }
 
-// Compute web URL relative to /LAGUNAFINDS-BACKEND/uploads/...
-$scriptDir = str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/LAGUNAFINDS-BACKEND/src/api/upload.php'));
-$backendRoot = preg_replace('#/src/api$#i', '', $scriptDir);
-$publicUrl = rtrim($backendRoot, '/') . '/uploads/' . $folder . '/' . $filename;
+// Compute web URL: uses APP_URL env var on Render (so external frontends resolve images),
+// or relative /LAGUNAFINDS-BACKEND/uploads/... on local XAMPP
+$appUrl = rtrim((string)(getenv('APP_URL') ?: ''), '/');
+if ($appUrl !== '') {
+    $publicUrl = $appUrl . '/uploads/' . $folder . '/' . $filename;
+} else {
+    $scriptDir = str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/LAGUNAFINDS-BACKEND/src/api/upload.php'));
+    $backendRoot = preg_replace('#/src/api$#i', '', $scriptDir);
+    $publicUrl = rtrim($backendRoot, '/') . '/uploads/' . $folder . '/' . $filename;
+}
 
 json_out([
     'ok'       => true,

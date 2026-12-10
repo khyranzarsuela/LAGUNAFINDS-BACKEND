@@ -1,0 +1,9 @@
+.git
+.gitignore
+.env
+.vscode
+*.md
+database/*.txt
+*.log
+.DS_Store
+Thumbs.db

@@ -60,10 +60,17 @@ set_exception_handler(function (Throwable $e): void {
     exit;
 });
 
-// Allow local dev origins (e.g. Live Server or separate port) with credentials
+// Allow local dev origins + deployed frontend origins (via CORS_ORIGINS env var, comma-separated)
 if (!empty($_SERVER['HTTP_ORIGIN'])) {
-    $origin = $_SERVER['HTTP_ORIGIN'];
-    if (preg_match('#^https?://(localhost|127\.0\.0\.1)(:\d+)?$#i', $origin)) {
+    $origin = rtrim((string)$_SERVER['HTTP_ORIGIN'], '/');
+    $allowedEnv = array_filter(array_map(
+        fn($o) => rtrim(trim($o), '/'),
+        explode(',', (string)(getenv('CORS_ORIGINS') ?: ''))
+    ));
+    $isLocal   = (bool)preg_match('#^https?://(localhost|127\.0\.0\.1)(:\d+)?$#i', $origin);
+    $isAllowed = $isLocal || in_array($origin, $allowedEnv, true) || in_array('*', $allowedEnv, true);
+
+    if ($isAllowed) {
         header('Access-Control-Allow-Origin: ' . $origin);
         header('Access-Control-Allow-Credentials: true');
         header('Access-Control-Allow-Headers: Content-Type, X-Guest-Token');
@@ -77,11 +84,13 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
     exit;
 }
 
-const DB_HOST = '127.0.0.1';
-const DB_PORT = 3306;
-const DB_NAME = 'lagunafinds';
-const DB_USER = 'root';
-const DB_PASS = '';
+// Reads Render/cloud environment variables when deployed; falls back to local XAMPP defaults
+define('DB_HOST', getenv('DB_HOST') ?: '127.0.0.1');
+define('DB_PORT', (int)(getenv('DB_PORT') ?: 3306));
+define('DB_NAME', getenv('DB_NAME') ?: 'lagunafinds');
+define('DB_USER', getenv('DB_USER') ?: 'root');
+define('DB_PASS', getenv('DB_PASS') !== false ? (string)getenv('DB_PASS') : '');
+define('DB_SSL',  in_array(strtolower((string)(getenv('DB_SSL') ?: '')), ['1', 'true', 'yes', 'required'], true));
 
 // Role IDs matching `roles` table
 const ROLE_ADMIN  = 1;
@@ -91,13 +100,16 @@ const ROLE_RIDER  = 4;
 
 function start_session(): void {
     if (session_status() === PHP_SESSION_NONE) {
-        $isHttps = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
+        $fwdProto = strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
+        $isHttps  = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || $fwdProto === 'https';
+        $hasCrossOrigin = !empty($_SERVER['HTTP_ORIGIN'])
+            && !preg_match('#^https?://(localhost|127\.0\.0\.1)(:\d+)?$#i', (string)$_SERVER['HTTP_ORIGIN']);
         session_set_cookie_params([
             'lifetime' => 0,
             'path'     => '/',
             'secure'   => $isHttps,
             'httponly' => true,
-            'samesite' => 'Lax',
+            'samesite' => ($isHttps && $hasCrossOrigin) ? 'None' : 'Lax',
         ]);
         session_start();
     }
@@ -129,15 +141,25 @@ function clear_user_session(): void {
 function db(): PDO {
     static $pdo = null;
     if ($pdo === null) {
+        $opts = [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES   => false,
+        ];
+        if (DB_SSL && defined('PDO::MYSQL_ATTR_SSL_CA')) {
+            $caPath = getenv('DB_SSL_CA') ?: '/etc/ssl/certs/ca-certificates.crt';
+            if (is_file($caPath)) {
+                $opts[PDO::MYSQL_ATTR_SSL_CA] = $caPath;
+            }
+            if (defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')) {
+                $opts[PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = false;
+            }
+        }
         $pdo = new PDO(
             'mysql:host=' . DB_HOST . ';port=' . DB_PORT . ';dbname=' . DB_NAME . ';charset=utf8mb4',
             DB_USER,
             DB_PASS,
-            [
-                PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-                PDO::ATTR_EMULATE_PREPARES   => false,
-            ]
+            $opts
         );
     }
     return $pdo;
