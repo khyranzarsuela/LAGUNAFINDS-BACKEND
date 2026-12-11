@@ -12,7 +12,7 @@ $adminId = (int)$admin['id'];
 $pdo     = db();
 $method  = $_SERVER['REQUEST_METHOD'];
 
-// ---------- GET: FULL ADMIN OVERVIEW ----------
+// ---------- GET: FULL ADMIN OVERVIEW -----------
 if ($method === 'GET') {
     $totalUsers    = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
     $totalProducts = (int)$pdo->query('SELECT COUNT(*) FROM products WHERE deleted_at IS NULL')->fetchColumn();
