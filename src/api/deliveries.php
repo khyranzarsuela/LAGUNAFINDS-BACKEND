@@ -6,7 +6,7 @@
 require_once __DIR__ . '/../config/config.php';
 
 start_session();
-$user    = require_role(ROLE_RIDER, ROLE_ADMIN);
+$user    = require_role(ROLE_RIDER);
 $riderId = (int)$user['id'];
 $pdo     = db();
 $method  = $_SERVER['REQUEST_METHOD'];
@@ -75,11 +75,11 @@ if ($method === 'GET') {
     $activeStmt->execute([$riderId]);
     $active = hydrate_delivery_rows($pdo, $activeStmt->fetchAll());
 
-    // Unassigned rider-fulfillment deliveries open to claim (via vw_rider_delivery_summary)
+    // Unassigned rider-fulfillment deliveries open to claim (ONLY after seller clicked Accept & Pack -> status = 'packed')
     $availStmt = $pdo->query(
         'SELECT *
          FROM vw_rider_delivery_summary
-         WHERE rider_id IS NULL AND fulfillment = "rider" AND order_status IN ("pending","confirmed","packed")
+         WHERE rider_id IS NULL AND fulfillment = "rider" AND order_status = "packed"
          ORDER BY placed_at ASC
          LIMIT 25'
     );
@@ -149,6 +149,17 @@ if ($method === 'POST') {
         $res = $sp->fetch(PDO::FETCH_ASSOC);
         $sp->closeCursor();
 
+        // Also notify seller(s) that a rider claimed the order for pickup
+        $ordNum = $res['order_number'] ?? ('#' . $orderId);
+        $riderName = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? '')) ?: 'A rider';
+        $pdo->prepare(
+            'INSERT INTO notifications (user_id, role_id, title, body, link)
+             SELECT DISTINCT p.seller_id, ?, ?, ?, "pages/sellers/sellerOrders.html?tab=to_pickup"
+             FROM order_items oi
+             INNER JOIN products p ON p.id = oi.product_id
+             WHERE oi.order_id = ?'
+        )->execute([ROLE_SELLER, 'Rider Claimed Order (' . $ordNum . ')', $riderName . ' accepted the delivery and is heading to pick up the package.', $orderId]);
+
         json_out(['ok' => true, 'order_id' => $orderId, 'order_number' => $res['order_number'] ?? null]);
     }
 
@@ -179,8 +190,17 @@ if ($method === 'PUT') {
         $pdo->prepare('UPDATE deliveries SET status = "in_transit" WHERE order_id = ?')->execute([$orderId]);
         $pdo->prepare('UPDATE orders SET status = "out_for_delivery" WHERE id = ?')->execute([$orderId]);
 
-        $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, "pages/users/userTransactions.html")')
-            ->execute([$del['buyer_id'], ROLE_USER, 'Out for Delivery (' . $del['order_number'] . ')', 'Your rider has picked up your order and is on the way!']);
+        $riderName = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? '')) ?: 'Your rider';
+        $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, "pages/users/userTransactions.html?tab=to_receive")')
+            ->execute([$del['buyer_id'], ROLE_USER, 'Out for Delivery (' . $del['order_number'] . ')', $riderName . ' has picked up your order and is on the way!']);
+
+        $pdo->prepare(
+            'INSERT INTO notifications (user_id, role_id, title, body, link)
+             SELECT DISTINCT p.seller_id, ?, ?, ?, "pages/sellers/sellerOrders.html?tab=to_pickup"
+             FROM order_items oi
+             INNER JOIN products p ON p.id = oi.product_id
+             WHERE oi.order_id = ?'
+        )->execute([ROLE_SELLER, 'Order Picked Up (' . $del['order_number'] . ')', $riderName . ' picked up order ' . $del['order_number'] . ' and is now delivering to the buyer.', $orderId]);
 
         json_out(['ok' => true, 'delivery_status' => 'in_transit', 'order_status' => 'out_for_delivery']);
     }
@@ -199,6 +219,14 @@ if ($method === 'PUT') {
         $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, "pages/users/userTransactions.html")')
             ->execute([$del['buyer_id'], ROLE_USER, 'Order Delivered (' . $del['order_number'] . ')', 'Your order has been delivered! You can now leave a verified review.']);
 
+        $pdo->prepare(
+            'INSERT INTO notifications (user_id, role_id, title, body, link)
+             SELECT DISTINCT p.seller_id, ?, ?, ?, "pages/sellers/sellerOrders.html?tab=delivered"
+             FROM order_items oi
+             INNER JOIN products p ON p.id = oi.product_id
+             WHERE oi.order_id = ?'
+        )->execute([ROLE_SELLER, 'Order Delivered (' . $del['order_number'] . ')', 'The rider delivered order ' . $del['order_number'] . ' to the buyer.', $orderId]);
+
         json_out(['ok' => true, 'delivery_status' => 'delivered', 'order_status' => 'delivered']);
     }
 
@@ -207,6 +235,13 @@ if ($method === 'PUT') {
         $pdo->prepare('UPDATE deliveries SET notes = ? WHERE order_id = ?')->execute([$noteText, $orderId]);
         $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, "pages/users/userTransactions.html")')
             ->execute([$del['buyer_id'], ROLE_USER, 'Delivery Attempted (' . $del['order_number'] . ')', $noteText]);
+        $pdo->prepare(
+            'INSERT INTO notifications (user_id, role_id, title, body, link)
+             SELECT DISTINCT p.seller_id, ?, ?, ?, "pages/sellers/sellerOrders.html?tab=to_pickup"
+             FROM order_items oi
+             INNER JOIN products p ON p.id = oi.product_id
+             WHERE oi.order_id = ?'
+        )->execute([ROLE_SELLER, 'Delivery Attempted (' . $del['order_number'] . ')', $noteText, $orderId]);
         json_out(['ok' => true, 'notes' => $noteText]);
     }
 

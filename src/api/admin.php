@@ -46,78 +46,105 @@ if ($method === 'GET') {
          LIMIT 10'
     )->fetchAll();
 
+    // Check if migration 010 approval_status & migration 011 seller_status columns exist
+    $hasApproval = false;
+    try {
+        $hasApproval = (bool)$pdo->query("SHOW COLUMNS FROM users LIKE 'approval_status'")->fetch();
+    } catch (Throwable $e) {
+        $hasApproval = false;
+    }
+    $hasSellerStatus = has_seller_status_col($pdo);
+    $approvalCol     = $hasApproval ? 'u.approval_status,' : '"approved" AS approval_status,';
+    $sellerStatusCol = $hasSellerStatus ? 'u.seller_status,' : '"none" AS seller_status,';
+
     // Users list
     $users = $pdo->query(
-        'SELECT u.id, u.first_name, u.last_name, u.username, u.email, u.phone,
+        "SELECT u.id, u.first_name, u.last_name, u.username, u.email, u.phone,
                 u.role_id, r.slug AS role, r.name AS role_name,
-                u.is_active, u.is_available, u.shop_name, u.created_at,
+                u.is_active, {$approvalCol} {$sellerStatusCol} u.is_available,
+                u.shop_name, u.pickup_address, u.maker_story, u.created_at,
                 m.name AS municipality_name
          FROM users u
          INNER JOIN roles r ON r.id = u.role_id
          LEFT JOIN municipalities m ON m.id = u.municipality_id
          ORDER BY u.id DESC
-         LIMIT 200'
+         LIMIT 200"
     )->fetchAll();
 
-    // Products list
-    $products = $pdo->query(
-        'SELECT p.id, p.name, p.price, p.stock, c.name AS category, p.is_active,
-                (SELECT pi.image_url FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS image_url,
-                m.name AS municipality_name,
-                COALESCE(NULLIF(u.shop_name, ""), CONCAT(u.first_name, " ", u.last_name)) AS seller_name
-         FROM products p
-         INNER JOIN municipalities m ON m.id = p.municipality_id
-         INNER JOIN users u ON u.id = p.seller_id
-         LEFT JOIN categories c ON c.id = p.category_id
-         WHERE p.deleted_at IS NULL
-         ORDER BY p.id DESC
-         LIMIT 200'
-    )->fetchAll();
+    // Attach multi-role eligibility array to each user row
+    foreach ($users as &$uRow) {
+        $uSellerSt = (string)($uRow['seller_status'] ?? 'none');
+        if ((int)$uRow['role_id'] === ROLE_SELLER && (int)$uRow['is_active'] === 1 && $uSellerSt === 'none') {
+            $uSellerSt = 'verified';
+            $uRow['seller_status'] = 'verified';
+        }
+        $uRow['roles'] = user_eligible_roles($pdo, (int)$uRow['id'], (int)$uRow['role_id'], (int)$uRow['is_active'], $uSellerSt);
+    }
+    unset($uRow);
 
-    // Orders list
-    $orders = $pdo->query(
-        'SELECT o.id, o.order_number, o.status, o.fulfillment, o.payment_method,
-                o.delivery_address, o.contact_name, o.contact_phone, o.total, o.placed_at,
-                CONCAT(b.first_name, " ", b.last_name) AS buyer_name,
-                d.rider_id, d.status AS delivery_status,
-                CONCAT(r.first_name, " ", r.last_name) AS rider_name,
-                GROUP_CONCAT(DISTINCT COALESCE(NULLIF(s.shop_name, ""), CONCAT(s.first_name, " ", s.last_name)) SEPARATOR ", ") AS seller_names,
-                GROUP_CONCAT(DISTINCT pm.name SEPARATOR ", ") AS origin_towns,
-                GROUP_CONCAT(CONCAT(p.name, " × ", oi.quantity) SEPARATOR ", ") AS items_summary
-         FROM orders o
-         INNER JOIN users b ON b.id = o.buyer_id
-         LEFT JOIN deliveries d ON d.order_id = o.id
-         LEFT JOIN users r ON r.id = d.rider_id
-         LEFT JOIN order_items oi ON oi.order_id = o.id
-         LEFT JOIN products p ON p.id = oi.product_id
-         LEFT JOIN users s ON s.id = p.seller_id
-         LEFT JOIN municipalities pm ON pm.id = p.municipality_id
-         GROUP BY o.id
-         ORDER BY o.placed_at DESC
-         LIMIT 100'
-    )->fetchAll();
+    // Pending Seller, Rider, & Buyer Shop Verification applications for moderation
+    $pendingApprovals = [];
+    foreach ($users as $u) {
+        $rid = (int)$u['role_id'];
+        if (($rid === ROLE_SELLER || $rid === ROLE_RIDER) && ($hasApproval ? ($u['approval_status'] ?? 'approved') === 'pending' : (int)$u['is_active'] === 0)) {
+            $u['application_type'] = $rid === ROLE_SELLER ? 'seller' : 'rider';
+            $pendingApprovals[] = $u;
+        } elseif ($rid === ROLE_USER && ($u['seller_status'] ?? 'none') === 'pending') {
+            $u['application_type'] = 'shop';
+            $pendingApprovals[] = $u;
+        }
+    }
 
-    // Municipalities summary
-    $municipalities = $pdo->prepare(
-        'SELECT m.id, m.name, m.signature_product, m.products, m.image_url,
-                (SELECT COUNT(*) FROM users u WHERE u.municipality_id = m.id AND u.role_id = ?) AS seller_count,
+    // Municipalities summary (including classification, town_tag, founded_year, tagline, local_history)
+    $hasMuniDetails = false;
+    try {
+        $hasMuniDetails = (bool)$pdo->query("SHOW COLUMNS FROM municipalities LIKE 'founded_year'")->fetch();
+    } catch (Throwable $e) {
+        $hasMuniDetails = false;
+    }
+    $muniDetailSql = $hasMuniDetails ? 'm.founded_year, m.tagline, ' : '';
+    $verifiedSellerSql = verified_seller_where_sql($pdo, 'u');
+    $municipalities = $pdo->query(
+        "SELECT m.id, m.name, m.classification, m.town_tag, {$muniDetailSql}m.signature_product, m.products, m.local_history, m.image_url,
+                (SELECT COUNT(*) FROM users u WHERE u.municipality_id = m.id AND u.is_active = 1 AND {$verifiedSellerSql}) AS seller_count,
                 (SELECT COUNT(*) FROM products p WHERE p.municipality_id = m.id AND p.deleted_at IS NULL) AS product_count
          FROM municipalities m
-         ORDER BY m.name ASC'
+         ORDER BY m.name ASC"
     );
-    $municipalities->execute([ROLE_SELLER]);
     $muniList = $municipalities->fetchAll();
 
-    // Riders dispatch list
+    // Laguna History Events & Featured Heritage Landmarks (safe fallback if migration 008 not yet imported)
+    $historyEvents = [];
+    $heritageLandmarks = [];
+    try {
+        $historyEvents = $pdo->query(
+            'SELECT e.id, e.era, e.year_label, e.title, e.description, e.municipality_id,
+                    m.name AS municipality_name, e.sort_order, e.is_active, e.created_at
+             FROM laguna_history_events e
+             LEFT JOIN municipalities m ON m.id = e.municipality_id
+             ORDER BY e.sort_order ASC, e.id ASC'
+        )->fetchAll();
+        $heritageLandmarks = $pdo->query(
+            'SELECT l.id, l.municipality_id, m.name AS municipality_name, l.name, l.subtitle,
+                    l.description, l.image_url, l.is_featured, l.sort_order, l.created_at
+             FROM heritage_landmarks l
+             INNER JOIN municipalities m ON m.id = l.municipality_id
+             ORDER BY l.sort_order ASC, l.id ASC'
+        )->fetchAll();
+    } catch (PDOException $e) {
+        // Migration 008 pending
+    }
+
+    // Riders directory (read-only moderation list — riders self-claim deliveries first-come, first-served)
     $ridersStmt = $pdo->prepare(
-        'SELECT u.id, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS name, u.phone,
-                u.vehicle_type, u.vehicle_id, u.is_active, u.is_available,
+        "SELECT u.id, TRIM(CONCAT(u.first_name, ' ', u.last_name)) AS name, u.email, u.phone,
+                u.vehicle_type, u.vehicle_id, u.is_active, {$approvalCol} u.is_available,
                 m.name AS area,
-                (SELECT COUNT(*) FROM deliveries d WHERE d.rider_id = u.id AND d.status <> "delivered") AS active_deliveries
+                (SELECT COUNT(*) FROM deliveries d WHERE d.rider_id = u.id AND d.status <> 'delivered') AS active_deliveries
          FROM users u
          LEFT JOIN municipalities m ON m.id = u.municipality_id
          WHERE u.role_id = ?
-         ORDER BY u.is_available DESC, active_deliveries ASC, name ASC'
+         ORDER BY u.is_active DESC, u.is_available DESC, active_deliveries ASC, name ASC"
     );
     $ridersStmt->execute([ROLE_RIDER]);
     $riders = $ridersStmt->fetchAll();
@@ -133,24 +160,28 @@ if ($method === 'GET') {
     json_out([
         'ok' => true,
         'stats' => [
-            'total_users'    => $totalUsers,
-            'total_products' => $totalProducts,
-            'total_orders'   => $totalOrders,
-            'pending_orders' => $pendingOrders,
-            'total_revenue'  => round($totalRevenue, 2),
+            'total_users'       => $totalUsers,
+            'total_sellers'     => count(array_filter($users, fn($u) => (int)$u['is_active'] === 1 && in_array('seller', $u['roles'] ?? [], true))),
+            'total_riders'      => count(array_filter($users, fn($u) => (int)$u['is_active'] === 1 && in_array('rider', $u['roles'] ?? [], true))),
+            'pending_approvals' => count($pendingApprovals),
+            'total_products'    => $totalProducts,
+            'total_orders'      => $totalOrders,
+            'pending_orders'    => $pendingOrders,
+            'total_revenue'     => round($totalRevenue, 2),
         ],
         'charts' => [
             'municipalities' => $topMuniRows,
             'categories'     => $topCatRows,
         ],
-        'low_stock'      => $lowStock,
-        'users'          => $users,
-        'products'       => $products,
-        'orders'         => $orders,
-        'categories'     => $topCatRows,
-        'municipalities' => $muniList,
-        'riders'         => $riders,
-        'vouchers'       => $vouchers,
+        'low_stock'          => $lowStock,
+        'users'              => $users,
+        'pending_approvals'  => $pendingApprovals,
+        'categories'         => $topCatRows,
+        'municipalities'     => $muniList,
+        'riders'             => $riders,
+        'vouchers'           => $vouchers,
+        'history_events'     => $historyEvents,
+        'heritage_landmarks' => $heritageLandmarks,
     ]);
 }
 
@@ -175,10 +206,15 @@ if ($method === 'POST') {
     }
 
     if ($action === 'create_municipality') {
-        $name = trim((string)($b['name'] ?? ''));
-        $sig  = trim((string)($b['signature_product'] ?? ''));
-        $prod = trim((string)($b['products'] ?? ''));
-        $img  = trim((string)($b['image_url'] ?? ''));
+        $name    = trim((string)($b['name'] ?? ''));
+        $class   = in_array($b['classification'] ?? '', ['city', 'municipality'], true) ? $b['classification'] : 'municipality';
+        $tag     = in_array($b['town_tag'] ?? '', ['heritage', 'crafts', 'delicacies', 'general'], true) ? $b['town_tag'] : 'general';
+        $founded = trim((string)($b['founded_year'] ?? ''));
+        $tagline = trim((string)($b['tagline'] ?? ''));
+        $sig     = trim((string)($b['signature_product'] ?? ''));
+        $prod    = trim((string)($b['products'] ?? ''));
+        $hist    = trim((string)($b['local_history'] ?? ''));
+        $img     = trim((string)($b['image_url'] ?? ''));
         if ($name === '' || mb_strlen($name) > 60) {
             json_err('Municipality name is required (max 60 chars).', 400);
         }
@@ -186,9 +222,77 @@ if ($method === 'POST') {
         $chk->execute([$name]);
         if ($chk->fetch()) json_err('Municipality already exists.', 409);
 
-        $ins = $pdo->prepare('INSERT INTO municipalities (name, signature_product, products, image_url) VALUES (?, ?, ?, ?)');
-        $ins->execute([$name, $sig !== '' ? $sig : null, $prod !== '' ? $prod : null, $img !== '' ? $img : null]);
+        $hasMuniDetails = (bool)$pdo->query("SHOW COLUMNS FROM municipalities LIKE 'founded_year'")->fetch();
+        if ($hasMuniDetails) {
+            $ins = $pdo->prepare(
+                'INSERT INTO municipalities (name, classification, town_tag, founded_year, tagline, signature_product, products, local_history, image_url)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            );
+            $ins->execute([
+                $name, $class, $tag,
+                $founded !== '' ? mb_substr($founded, 0, 20) : null,
+                $tagline !== '' ? mb_substr($tagline, 0, 180) : null,
+                $sig !== '' ? $sig : null,
+                $prod !== '' ? $prod : null,
+                $hist !== '' ? $hist : null,
+                $img !== '' ? $img : null,
+            ]);
+        } else {
+            $ins = $pdo->prepare(
+                'INSERT INTO municipalities (name, classification, town_tag, signature_product, products, local_history, image_url)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)'
+            );
+            $ins->execute([
+                $name, $class, $tag,
+                $sig !== '' ? $sig : null,
+                $prod !== '' ? $prod : null,
+                $hist !== '' ? $hist : null,
+                $img !== '' ? $img : null,
+            ]);
+        }
         json_out(['ok' => true, 'id' => (int)$pdo->lastInsertId(), 'name' => $name], 201);
+    }
+
+    if ($action === 'create_history_event') {
+        $era    = in_array($b['era'] ?? '', ['spanish', 'rizal', 'revolution', 'crafts'], true) ? $b['era'] : 'spanish';
+        $year   = trim((string)($b['year_label'] ?? ''));
+        $title  = trim((string)($b['title'] ?? ''));
+        $desc   = trim((string)($b['description'] ?? ''));
+        $muniId = !empty($b['municipality_id']) ? (int)$b['municipality_id'] : null;
+        $sort   = max(0, (int)($b['sort_order'] ?? 0));
+        if ($year === '' || $title === '' || $desc === '') {
+            json_err('Year label, title, and description are required.', 400);
+        }
+        $ins = $pdo->prepare(
+            'INSERT INTO laguna_history_events (era, year_label, title, description, municipality_id, sort_order, is_active, created_by)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
+        );
+        $ins->execute([$era, $year, $title, $desc, $muniId, $sort, $adminId]);
+        json_out(['ok' => true, 'id' => (int)$pdo->lastInsertId()], 201);
+    }
+
+    if ($action === 'create_landmark') {
+        $muniId = (int)($b['municipality_id'] ?? 0);
+        $name   = trim((string)($b['name'] ?? ''));
+        $sub    = trim((string)($b['subtitle'] ?? ''));
+        $desc   = trim((string)($b['description'] ?? ''));
+        $img    = trim((string)($b['image_url'] ?? ''));
+        $sort   = max(0, (int)($b['sort_order'] ?? 0));
+        if ($muniId <= 0 || $name === '') {
+            json_err('Municipality and landmark name are required.', 400);
+        }
+        $ins = $pdo->prepare(
+            'INSERT INTO heritage_landmarks (municipality_id, name, subtitle, description, image_url, is_featured, sort_order, created_by)
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?)'
+        );
+        $ins->execute([
+            $muniId, $name,
+            $sub !== '' ? $sub : null,
+            $desc !== '' ? $desc : null,
+            $img !== '' ? $img : null,
+            $sort, $adminId,
+        ]);
+        json_out(['ok' => true, 'id' => (int)$pdo->lastInsertId()], 201);
     }
 
     if ($action === 'create_voucher') {
@@ -239,83 +343,220 @@ if ($method === 'PUT') {
         json_out(['ok' => true, 'is_active' => (bool)$active]);
     }
 
-    if ($action === 'toggle_product') {
-        $pid = (int)($b['product_id'] ?? 0);
-        if ($pid <= 0) json_err('product_id is required.', 400);
-        $active = !empty($b['is_active']) ? 1 : 0;
-        $pdo->prepare('UPDATE products SET is_active = ? WHERE id = ?')->execute([$active, $pid]);
-        json_out(['ok' => true, 'is_active' => (bool)$active]);
-    }
+    if ($action === 'approve_user' || $action === 'reject_user') {
+        $uid = (int)($b['user_id'] ?? 0);
+        if ($uid <= 0) json_err('user_id is required.', 400);
+        if ($uid === $adminId) json_err('You cannot moderate your own admin account.', 400);
 
-    if ($action === 'assign_rider') {
-        $orderId = (int)($b['order_id'] ?? 0);
-        $riderId = (int)($b['rider_id'] ?? 0);
-        if ($orderId <= 0 || $riderId <= 0) json_err('order_id and rider_id are required.', 400);
+        $hasApproval = false;
+        try {
+            $hasApproval = (bool)$pdo->query("SHOW COLUMNS FROM users LIKE 'approval_status'")->fetch();
+        } catch (Throwable $e) {
+            $hasApproval = false;
+        }
+        $hasSellerStatus = has_seller_status_col($pdo);
+        $selCols = 'id, first_name, last_name, role_id, shop_name' . ($hasSellerStatus ? ', seller_status' : '');
+        $chk = $pdo->prepare("SELECT {$selCols} FROM users WHERE id = ? LIMIT 1");
+        $chk->execute([$uid]);
+        $target = $chk->fetch();
+        if (!$target) json_err('Account not found.', 404);
 
-        $rChk = $pdo->prepare('SELECT id, first_name, last_name FROM users WHERE id = ? AND role_id = ? AND is_active = 1 LIMIT 1');
-        $rChk->execute([$riderId, ROLE_RIDER]);
-        $rider = $rChk->fetch();
-        if (!$rider) json_err('Selected rider is not valid or active.', 400);
+        $roleId            = (int)$target['role_id'];
+        $isApprove         = ($action === 'approve_user');
+        $isShopUpgrade     = ($roleId === ROLE_USER && ($target['seller_status'] ?? 'none') === 'pending');
 
-        $oChk = $pdo->prepare('SELECT id, buyer_id, order_number FROM orders WHERE id = ? LIMIT 1');
-        $oChk->execute([$orderId]);
-        $ord = $oChk->fetch();
-        if (!$ord) json_err('Order not found.', 404);
+        if ($isShopUpgrade) {
+            // Existing Buyer applying to open a Verified Seller Shop:
+            // Approving grants seller_status='verified' + appends ROLE_SELLER into user_roles (unlocks Switch to Seller Account).
+            // Rejecting sets seller_status='rejected' while keeping their Buyer account active.
+            $newSellerStatus = $isApprove ? 'verified' : 'rejected';
+            $pdo->prepare('UPDATE users SET seller_status = ?, is_active = 1 WHERE id = ?')
+                ->execute([$newSellerStatus, $uid]);
 
-        $upsert = $pdo->prepare(
-            'INSERT INTO deliveries (order_id, rider_id, status, assigned_at)
-             VALUES (?, ?, "assigned", NOW())
-             ON DUPLICATE KEY UPDATE rider_id = VALUES(rider_id), assigned_at = NOW()'
-        );
-        $upsert->execute([$orderId, $riderId]);
+            if ($isApprove && has_user_roles_table($pdo)) {
+                $urIns = $pdo->prepare('INSERT IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)');
+                $urIns->execute([$uid, ROLE_USER]);
+                $urIns->execute([$uid, ROLE_SELLER]);
+            }
 
-        $riderName = trim($rider['first_name'] . ' ' . $rider['last_name']);
-        $nStmt = $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, ?)');
-        $nStmt->execute([$riderId, ROLE_RIDER, 'New Delivery Assigned (' . $ord['order_number'] . ')', 'Admin assigned order ' . $ord['order_number'] . ' to you.', 'pages/riders/riderDashboard.html']);
-        $nStmt->execute([$ord['buyer_id'], ROLE_USER, 'Rider Assigned (' . $ord['order_number'] . ')', $riderName . ' has been assigned to deliver your order.', 'pages/users/userTransactions.html']);
+            $shopLabel = trim((string)($target['shop_name'] ?? '')) ?: 'Your shop';
+            $title = $isApprove ? 'Shop Verified! Switch to Seller Account' : 'Shop Application Declined';
+            $bodyText = $isApprove
+                ? 'Congratulations! "' . $shopLabel . '" has been verified by Admin. Open your profile menu and click "Switch to Seller Account" anytime.'
+                : 'Your shop registration for "' . $shopLabel . '" was not approved at this time. You may update your details and re-apply.';
+            $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, ?)')
+                ->execute([$uid, ROLE_USER, $title, $bodyText, 'pages/users/userDashboard.html']);
 
-        json_out(['ok' => true, 'rider_name' => $riderName]);
-    }
-
-    if ($action === 'update_order_status') {
-        $orderId = (int)($b['order_id'] ?? 0);
-        $status  = trim((string)($b['status'] ?? ''));
-        $valid   = ['pending', 'confirmed', 'packed', 'out_for_delivery', 'delivered', 'cancelled'];
-        if ($orderId <= 0 || !in_array($status, $valid, true)) {
-            json_err('Valid order_id and status are required.', 400);
+            json_out([
+                'ok'              => true,
+                'user_id'         => $uid,
+                'application_type'=> 'shop',
+                'seller_status'   => $newSellerStatus,
+                'approval_status' => 'approved',
+                'is_active'       => true,
+            ]);
         }
 
-        $pdo->prepare('UPDATE orders SET status = ? WHERE id = ?')->execute([$status, $orderId]);
-        if ($status === 'out_for_delivery') {
-            $pdo->prepare('UPDATE deliveries SET status = "in_transit" WHERE order_id = ?')->execute([$orderId]);
-        } elseif ($status === 'delivered') {
-            $pdo->prepare('UPDATE deliveries SET status = "delivered", delivered_at = NOW() WHERE order_id = ?')->execute([$orderId]);
-            $oRow = $pdo->prepare('SELECT buyer_id, order_number FROM orders WHERE id = ?');
-            $oRow->execute([$orderId]);
-            if ($ord = $oRow->fetch()) {
-                $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, "pages/users/userTransactions.html")')
-                    ->execute([$ord['buyer_id'], ROLE_USER, 'Order Delivered (' . $ord['order_number'] . ')', 'Your order has been marked as delivered!']);
+        $newActive = $isApprove ? 1 : 0;
+        $newStatus = $isApprove ? 'approved' : 'rejected';
+
+        if ($hasApproval && $hasSellerStatus && $roleId === ROLE_SELLER) {
+            $newSellerSt = $isApprove ? 'verified' : 'rejected';
+            $pdo->prepare('UPDATE users SET is_active = ?, approval_status = ?, seller_status = ? WHERE id = ?')
+                ->execute([$newActive, $newStatus, $newSellerSt, $uid]);
+        } elseif ($hasApproval) {
+            $pdo->prepare('UPDATE users SET is_active = ?, approval_status = ? WHERE id = ?')
+                ->execute([$newActive, $newStatus, $uid]);
+        } else {
+            $pdo->prepare('UPDATE users SET is_active = ? WHERE id = ?')->execute([$newActive, $uid]);
+        }
+
+        // Grant dual roles in user_roles upon approval (Seller -> [buyer, seller], Rider -> [buyer, rider])
+        if ($isApprove && has_user_roles_table($pdo) && ($roleId === ROLE_SELLER || $roleId === ROLE_RIDER)) {
+            $urIns = $pdo->prepare('INSERT IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)');
+            $urIns->execute([$uid, ROLE_USER]);
+            $urIns->execute([$uid, $roleId]);
+        }
+
+        $link = $roleId === ROLE_SELLER ? 'pages/sellers/sellerDashboard.html' : ($roleId === ROLE_RIDER ? 'pages/riders/riderDashboard.html' : 'index.html');
+        $title = $isApprove ? 'Account Approved!' : 'Account Application Declined';
+        $bodyText = $isApprove
+            ? 'Welcome to LagunaFinds! Your account has been approved by Admin and is now active.'
+            : 'Your Seller/Rider application was not approved at this time. Please contact support for assistance.';
+        $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, ?)')
+            ->execute([$uid, $roleId, $title, $bodyText, $link]);
+
+        json_out(['ok' => true, 'user_id' => $uid, 'approval_status' => $newStatus, 'is_active' => (bool)$newActive]);
+    }
+
+    if ($action === 'toggle_product' || $action === 'assign_rider' || $action === 'update_order_status') {
+        json_err('Admin is moderation-only. Sellers manage their own products and riders claim deliveries first-come, first-served.', 403);
+    }
+
+    if ($action === 'update_municipality') {
+        $id      = (int)($b['id'] ?? 0);
+        $class   = in_array($b['classification'] ?? '', ['city', 'municipality'], true) ? $b['classification'] : 'municipality';
+        $tag     = in_array($b['town_tag'] ?? '', ['heritage', 'crafts', 'delicacies', 'general'], true) ? $b['town_tag'] : 'general';
+        $founded = trim((string)($b['founded_year'] ?? ''));
+        $tagline = trim((string)($b['tagline'] ?? ''));
+        $sig     = trim((string)($b['signature_product'] ?? ''));
+        $prod    = trim((string)($b['products'] ?? ''));
+        $hist    = trim((string)($b['local_history'] ?? ''));
+        $hasImg  = array_key_exists('image_url', $b);
+        $img     = $hasImg ? trim((string)($b['image_url'] ?? '')) : null;
+        if ($id <= 0) json_err('Municipality id is required.', 400);
+
+        $hasMuniDetails = (bool)$pdo->query("SHOW COLUMNS FROM municipalities LIKE 'founded_year'")->fetch();
+        if ($hasMuniDetails) {
+            if ($hasImg) {
+                $pdo->prepare(
+                    'UPDATE municipalities
+                     SET classification = ?, town_tag = ?, founded_year = ?, tagline = ?, signature_product = ?, products = ?, local_history = ?, image_url = ?
+                     WHERE id = ?'
+                )->execute([
+                    $class, $tag,
+                    $founded !== '' ? mb_substr($founded, 0, 20) : null,
+                    $tagline !== '' ? mb_substr($tagline, 0, 180) : null,
+                    $sig !== '' ? $sig : null,
+                    $prod !== '' ? $prod : null,
+                    $hist !== '' ? $hist : null,
+                    $img !== '' ? $img : null,
+                    $id
+                ]);
+            } else {
+                $pdo->prepare(
+                    'UPDATE municipalities
+                     SET classification = ?, town_tag = ?, founded_year = ?, tagline = ?, signature_product = ?, products = ?, local_history = ?
+                     WHERE id = ?'
+                )->execute([
+                    $class, $tag,
+                    $founded !== '' ? mb_substr($founded, 0, 20) : null,
+                    $tagline !== '' ? mb_substr($tagline, 0, 180) : null,
+                    $sig !== '' ? $sig : null,
+                    $prod !== '' ? $prod : null,
+                    $hist !== '' ? $hist : null,
+                    $id
+                ]);
+            }
+        } else {
+            if ($hasImg) {
+                $pdo->prepare(
+                    'UPDATE municipalities
+                     SET classification = ?, town_tag = ?, signature_product = ?, products = ?, local_history = ?, image_url = ?
+                     WHERE id = ?'
+                )->execute([$class, $tag, $sig !== '' ? $sig : null, $prod !== '' ? $prod : null, $hist !== '' ? $hist : null, $img !== '' ? $img : null, $id]);
+            } else {
+                $pdo->prepare(
+                    'UPDATE municipalities
+                     SET classification = ?, town_tag = ?, signature_product = ?, products = ?, local_history = ?
+                     WHERE id = ?'
+                )->execute([$class, $tag, $sig !== '' ? $sig : null, $prod !== '' ? $prod : null, $hist !== '' ? $hist : null, $id]);
             }
         }
         json_out(['ok' => true]);
     }
 
-    if ($action === 'update_municipality') {
-        $id   = (int)($b['id'] ?? 0);
-        $sig  = trim((string)($b['signature_product'] ?? ''));
-        $prod = trim((string)($b['products'] ?? ''));
-        $hasImg = array_key_exists('image_url', $b);
-        $img  = $hasImg ? trim((string)($b['image_url'] ?? '')) : null;
-        if ($id <= 0) json_err('Municipality id is required.', 400);
+    if ($action === 'update_history_event') {
+        $id     = (int)($b['id'] ?? 0);
+        $era    = in_array($b['era'] ?? '', ['spanish', 'rizal', 'revolution', 'crafts'], true) ? $b['era'] : 'spanish';
+        $year   = trim((string)($b['year_label'] ?? ''));
+        $title  = trim((string)($b['title'] ?? ''));
+        $desc   = trim((string)($b['description'] ?? ''));
+        $muniId = !empty($b['municipality_id']) ? (int)$b['municipality_id'] : null;
+        $sort   = max(0, (int)($b['sort_order'] ?? 0));
+        if ($id <= 0 || $year === '' || $title === '' || $desc === '') {
+            json_err('ID, year label, title, and description are required.', 400);
+        }
+        $pdo->prepare(
+            'UPDATE laguna_history_events
+             SET era = ?, year_label = ?, title = ?, description = ?, municipality_id = ?, sort_order = ?
+             WHERE id = ?'
+        )->execute([$era, $year, $title, $desc, $muniId, $sort, $id]);
+        json_out(['ok' => true]);
+    }
 
+    if ($action === 'toggle_history_event') {
+        $id = (int)($b['id'] ?? 0);
+        if ($id <= 0) json_err('History event id is required.', 400);
+        $active = !empty($b['is_active']) ? 1 : 0;
+        $pdo->prepare('UPDATE laguna_history_events SET is_active = ? WHERE id = ?')->execute([$active, $id]);
+        json_out(['ok' => true, 'is_active' => (bool)$active]);
+    }
+
+    if ($action === 'update_landmark') {
+        $id     = (int)($b['id'] ?? 0);
+        $muniId = (int)($b['municipality_id'] ?? 0);
+        $name   = trim((string)($b['name'] ?? ''));
+        $sub    = trim((string)($b['subtitle'] ?? ''));
+        $desc   = trim((string)($b['description'] ?? ''));
+        $sort   = max(0, (int)($b['sort_order'] ?? 0));
+        $hasImg = array_key_exists('image_url', $b);
+        $img    = $hasImg ? trim((string)($b['image_url'] ?? '')) : null;
+        if ($id <= 0 || $muniId <= 0 || $name === '') {
+            json_err('ID, municipality, and landmark name are required.', 400);
+        }
         if ($hasImg) {
-            $pdo->prepare('UPDATE municipalities SET signature_product = ?, products = ?, image_url = ? WHERE id = ?')
-                ->execute([$sig !== '' ? $sig : null, $prod !== '' ? $prod : null, $img !== '' ? $img : null, $id]);
+            $pdo->prepare(
+                'UPDATE heritage_landmarks
+                 SET municipality_id = ?, name = ?, subtitle = ?, description = ?, image_url = ?, sort_order = ?
+                 WHERE id = ?'
+            )->execute([$muniId, $name, $sub !== '' ? $sub : null, $desc !== '' ? $desc : null, $img !== '' ? $img : null, $sort, $id]);
         } else {
-            $pdo->prepare('UPDATE municipalities SET signature_product = ?, products = ? WHERE id = ?')
-                ->execute([$sig !== '' ? $sig : null, $prod !== '' ? $prod : null, $id]);
+            $pdo->prepare(
+                'UPDATE heritage_landmarks
+                 SET municipality_id = ?, name = ?, subtitle = ?, description = ?, sort_order = ?
+                 WHERE id = ?'
+            )->execute([$muniId, $name, $sub !== '' ? $sub : null, $desc !== '' ? $desc : null, $sort, $id]);
         }
         json_out(['ok' => true]);
+    }
+
+    if ($action === 'toggle_landmark') {
+        $id = (int)($b['id'] ?? 0);
+        if ($id <= 0) json_err('Landmark id is required.', 400);
+        $feat = !empty($b['is_featured']) ? 1 : 0;
+        $pdo->prepare('UPDATE heritage_landmarks SET is_featured = ? WHERE id = ?')->execute([$feat, $id]);
+        json_out(['ok' => true, 'is_featured' => (bool)$feat]);
     }
 
     if ($action === 'toggle_voucher') {
@@ -347,20 +588,7 @@ if ($method === 'DELETE') {
     }
 
     if ($action === 'delete_product') {
-        $pid = (int)($b['product_id'] ?? $_GET['product_id'] ?? 0);
-        if ($pid <= 0) json_err('product_id is required.', 400);
-
-        $ordCheck = $pdo->prepare('SELECT COUNT(*) FROM order_items WHERE product_id = ?');
-        $ordCheck->execute([$pid]);
-        if ((int)$ordCheck->fetchColumn() > 0) {
-            $pdo->prepare('DELETE FROM cart_items WHERE product_id = ?')->execute([$pid]);
-            $pdo->prepare('DELETE FROM wishlists WHERE product_id = ?')->execute([$pid]);
-            $pdo->prepare('UPDATE products SET is_active = 0, stock = 0, deleted_at = NOW() WHERE id = ?')->execute([$pid]);
-            json_out(['ok' => true, 'archived' => true, 'message' => 'Product had existing orders, so it was soft-deleted (order history preserved).']);
-        }
-
-        $pdo->prepare('DELETE FROM products WHERE id = ?')->execute([$pid]);
-        json_out(['ok' => true, 'archived' => false]);
+        json_err('Admin is moderation-only. Sellers manage and delete their own products.', 403);
     }
 
     if ($action === 'delete_voucher') {
@@ -374,6 +602,20 @@ if ($method === 'DELETE') {
         $cid = (int)($b['category_id'] ?? $_GET['category_id'] ?? 0);
         if ($cid <= 0) json_err('category_id is required.', 400);
         $pdo->prepare('DELETE FROM categories WHERE id = ?')->execute([$cid]);
+        json_out(['ok' => true]);
+    }
+
+    if ($action === 'delete_history_event') {
+        $id = (int)($b['id'] ?? $_GET['id'] ?? 0);
+        if ($id <= 0) json_err('History event id is required.', 400);
+        $pdo->prepare('DELETE FROM laguna_history_events WHERE id = ?')->execute([$id]);
+        json_out(['ok' => true]);
+    }
+
+    if ($action === 'delete_landmark') {
+        $id = (int)($b['id'] ?? $_GET['id'] ?? 0);
+        if ($id <= 0) json_err('Landmark id is required.', 400);
+        $pdo->prepare('DELETE FROM heritage_landmarks WHERE id = ?')->execute([$id]);
         json_out(['ok' => true]);
     }
 

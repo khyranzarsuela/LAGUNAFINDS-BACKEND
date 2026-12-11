@@ -15,16 +15,17 @@ $pdo = db();
 if (isset($_GET['id']) && (int)$_GET['id'] > 0) {
     $sellerId = (int)$_GET['id'];
 
+    $verifiedSellerSql = verified_seller_where_sql($pdo, 'u');
     $stmt = $pdo->prepare(
-        'SELECT u.id, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS seller_name,
+        "SELECT u.id, TRIM(CONCAT(u.first_name, ' ', u.last_name)) AS seller_name,
                 u.shop_name, u.pickup_address, u.maker_story, u.municipality_id, u.created_at,
                 m.name AS municipality_name, m.signature_product
          FROM users u
          LEFT JOIN municipalities m ON m.id = u.municipality_id
-         WHERE u.id = ? AND u.role_id = ? AND u.is_active = 1
-         LIMIT 1'
+         WHERE u.id = ? AND {$verifiedSellerSql} AND u.is_active = 1
+         LIMIT 1"
     );
-    $stmt->execute([$sellerId, ROLE_SELLER]);
+    $stmt->execute([$sellerId]);
     $shop = $stmt->fetch();
     if (!$shop) {
         json_err('Shop not found', 404);
@@ -100,8 +101,9 @@ if (isset($_GET['id']) && (int)$_GET['id'] > 0) {
 $q    = trim((string)($_GET['q'] ?? ''));
 $muni = trim((string)($_GET['municipality'] ?? ''));
 
-$where  = ['u.role_id = ?', 'u.is_active = 1'];
-$params = [ROLE_SELLER];
+$verifiedSellerSql = verified_seller_where_sql($pdo, 'u');
+$where  = [$verifiedSellerSql, 'u.is_active = 1'];
+$params = [];
 
 if ($q !== '') {
     $like = '%' . $q . '%';
@@ -122,13 +124,23 @@ if ($muni !== '') {
 
 $sql = 'SELECT u.id, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS seller_name,
                u.shop_name, u.pickup_address, u.maker_story, u.municipality_id, u.created_at,
-               m.name AS municipality_name,
+               m.name AS municipality_name, m.image_url AS municipality_image,
+               (
+                 SELECT pi.image_url
+                 FROM products p2
+                 INNER JOIN product_images pi ON pi.product_id = p2.id
+                 WHERE p2.seller_id = u.id AND p2.is_active = 1 AND p2.deleted_at IS NULL
+                 ORDER BY pi.is_primary DESC, p2.created_at DESC, pi.id ASC
+                 LIMIT 1
+               ) AS cover_image,
+               GROUP_CONCAT(DISTINCT c.name ORDER BY c.name SEPARATOR ",") AS categories,
                COUNT(DISTINCT p.id) AS product_count,
                COALESCE(ROUND(AVG(r.rating), 1), 0) AS avg_rating,
                COUNT(DISTINCT r.id) AS review_count
         FROM users u
         LEFT JOIN municipalities m ON m.id = u.municipality_id
         LEFT JOIN products p ON p.seller_id = u.id AND p.is_active = 1 AND p.deleted_at IS NULL
+        LEFT JOIN categories c ON c.id = p.category_id
         LEFT JOIN reviews r ON r.product_id = p.id
         WHERE ' . implode(' AND ', $where) . '
         GROUP BY u.id
@@ -144,6 +156,8 @@ $shops = array_map(fn($s) => [
     'municipality_name' => $s['municipality_name'],
     'pickup_address'    => $s['pickup_address'],
     'maker_story'       => $s['maker_story'],
+    'cover_image'       => $s['cover_image'] ?: $s['municipality_image'],
+    'categories'        => $s['categories'] ? explode(',', $s['categories']) : [],
     'joined'            => date('Y', strtotime($s['created_at'])),
     'product_count'     => (int)$s['product_count'],
     'avg_rating'        => (float)$s['avg_rating'],

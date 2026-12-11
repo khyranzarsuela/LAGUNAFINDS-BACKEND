@@ -9,7 +9,7 @@ header('Content-Type: application/json; charset=utf-8');
 
 start_session();
 
-$user    = require_user();
+$user    = require_role(ROLE_USER, ROLE_SELLER, ROLE_RIDER);
 $user_id = (int)$user['id'];
 $role    = $user['role'];
 $pdo     = db();
@@ -35,13 +35,18 @@ if ($method === 'GET') {
   } elseif ($role === 'seller') {
     $stmt = $pdo->prepare('
       SELECT o.*, CONCAT(u.first_name, " ", u.last_name) AS buyer_name, u.address AS buyer_address,
-             pm.name AS municipality_name, p.name AS product_name, oi.quantity,
-             oi.unit_price AS item_price, COALESCE(oi.unit_price * oi.quantity, o.total) AS price
+             pm.name AS municipality_name, p.id AS product_id, p.name AS product_name, p.bg_gradient AS product_bg,
+             (SELECT pi.image_url FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS product_image,
+             oi.quantity, oi.unit_price AS item_price, COALESCE(oi.unit_price * oi.quantity, o.total) AS price,
+             d.rider_id, d.status AS delivery_status, d.assigned_at, d.delivered_at,
+             TRIM(CONCAT(r.first_name, " ", r.last_name)) AS rider_name, r.phone AS rider_phone
       FROM orders o
       LEFT JOIN users u ON o.buyer_id = u.id
       LEFT JOIN order_items oi ON o.id = oi.order_id
       LEFT JOIN products p ON oi.product_id = p.id
       LEFT JOIN municipalities pm ON p.municipality_id = pm.id
+      LEFT JOIN deliveries d ON o.id = d.order_id
+      LEFT JOIN users r ON d.rider_id = r.id
       WHERE p.seller_id = ?
       ORDER BY o.placed_at DESC
     ');
@@ -65,14 +70,15 @@ if ($method === 'GET') {
       $itemStmt = $pdo->prepare('
         SELECT oi.product_id, oi.quantity, oi.unit_price, p.name, p.bg_gradient,
                (SELECT pi.image_url FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS image_url,
-               m.name AS municipality_name
+               m.name AS municipality_name,
+               EXISTS(SELECT 1 FROM reviews r WHERE r.product_id = oi.product_id AND r.user_id = ?) AS has_reviewed
         FROM order_items oi
         INNER JOIN products p ON p.id = oi.product_id
         INNER JOIN municipalities m ON m.id = p.municipality_id
         WHERE oi.order_id = ?
       ');
       foreach ($orders as &$ord) {
-        $itemStmt->execute([$ord['id']]);
+        $itemStmt->execute([$user_id, $ord['id']]);
         $ord['items'] = $itemStmt->fetchAll(PDO::FETCH_ASSOC);
       }
       unset($ord);
@@ -97,8 +103,11 @@ if ($method === 'GET') {
   json_out(['ok' => true, 'orders' => $orders]);
 }
 
-// ---------- POST: PLACE ORDER (TRANSACTIONAL CHECKOUT) ----------
+// ---------- POST: PLACE ORDER (TRANSACTIONAL CHECKOUT — BUYER MODE ONLY) ----------
 if ($method === 'POST') {
+  if ($role !== 'buyer') {
+    json_err('Only Buyer accounts can place orders. Please switch to your Buyer Account first.', 403);
+  }
   $fulfillment     = strtolower(trim((string)($input['fulfillment'] ?? 'rider')));
   $paymentMethod   = strtolower(trim((string)($input['payment_method'] ?? 'cod')));
   $paymentReceipt  = trim((string)($input['payment_receipt'] ?? ''));
@@ -216,10 +225,32 @@ if ($method === 'POST') {
   }
 }
 
-// ---------- PUT: UPDATE ORDER STATUS ----------
+// ---------- PUT: UPDATE ORDER STATUS OR PAYMENT PROOF ----------
 if ($method === 'PUT') {
   $order_id = intval($input['order_id'] ?? 0);
-  $status   = trim((string)($input['status'] ?? ''));
+  $action   = trim((string)($input['action'] ?? ''));
+
+  // Buyer submits GCash payment reference / proof for a pending order ("To pay" -> "To ship")
+  if ($role === 'buyer' && $action === 'submit_payment') {
+    $receipt = trim((string)($input['payment_receipt'] ?? ''));
+    if ($order_id <= 0 || $receipt === '') {
+      json_err('Order ID and payment reference/proof are required.', 400);
+    }
+    $chk = $pdo->prepare('SELECT id, status, payment_method FROM orders WHERE id = ? AND buyer_id = ? LIMIT 1');
+    $chk->execute([$order_id, $user_id]);
+    $ord = $chk->fetch(PDO::FETCH_ASSOC);
+    if (!$ord) {
+      json_err('Order not found.', 404);
+    }
+    if ($ord['status'] !== 'pending') {
+      json_err('Payment proof can only be submitted for pending orders.', 400);
+    }
+    $upd = $pdo->prepare('UPDATE orders SET payment_receipt = ? WHERE id = ? AND buyer_id = ?');
+    $upd->execute([mb_substr($receipt, 0, 255), $order_id, $user_id]);
+    json_out(['ok' => true, 'order_id' => $order_id, 'payment_receipt' => $receipt, 'message' => 'Payment proof submitted! Your order is now queued to ship.']);
+  }
+
+  $status = trim((string)($input['status'] ?? ''));
 
   if (!$order_id || !$status) {
     json_err('Order ID and status required', 400);
@@ -247,16 +278,18 @@ if ($method === 'PUT') {
   }
 
   if ($role === 'seller') {
-    $check = $pdo->prepare('SELECT o.status FROM orders o LEFT JOIN order_items oi ON o.id = oi.order_id LEFT JOIN products p ON oi.product_id = p.id WHERE o.id = ? AND p.seller_id = ? LIMIT 1');
+    $check = $pdo->prepare('SELECT o.status, o.order_number, d.rider_id FROM orders o LEFT JOIN order_items oi ON o.id = oi.order_id LEFT JOIN products p ON oi.product_id = p.id LEFT JOIN deliveries d ON o.id = d.order_id WHERE o.id = ? AND p.seller_id = ? LIMIT 1');
     $check->execute([$order_id, $user_id]);
     $order = $check->fetch(PDO::FETCH_ASSOC);
     if (!$order) {
       json_err('Not your order', 403);
     }
     $current = $order['status'];
+    $hasRider = !empty($order['rider_id']);
     if (!(
-      ($current === 'pending' && $status === 'confirmed') ||
-      ($current === 'confirmed' && $status === 'packed')
+      ($current === 'pending' && ($status === 'confirmed' || $status === 'packed')) ||
+      ($current === 'confirmed' && $status === 'packed') ||
+      ($current === 'packed' && $status === 'out_for_delivery' && $hasRider)
     )) {
       json_err('Invalid status transition for seller', 400);
     }
@@ -283,26 +316,64 @@ if ($method === 'PUT') {
   $stmt = $pdo->prepare('UPDATE orders SET status = ? WHERE id = ?');
   $stmt->execute([$status, $order_id]);
 
-  // Keep deliveries table in sync when rider updates status
+  // Keep deliveries table in sync when status becomes out_for_delivery or delivered
   if ($status === 'out_for_delivery') {
     $dStmt = $pdo->prepare('UPDATE deliveries SET status = "in_transit" WHERE order_id = ?');
     $dStmt->execute([$order_id]);
+    // If seller initiated handover, also notify the assigned rider
+    if ($role === 'seller' && !empty($order['rider_id'])) {
+      $ordRefR = $order['order_number'] ?: ('#' . $order_id);
+      $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, "pages/riders/riderActiveDeliveries.html")')
+        ->execute([(int)$order['rider_id'], ROLE_RIDER, 'Handover Confirmed (' . $ordRefR . ')', 'Seller marked order ' . $ordRefR . ' as handed over (In Transit).']);
+    }
   } elseif ($status === 'delivered') {
     $dStmt = $pdo->prepare('UPDATE deliveries SET status = "delivered", delivered_at = NOW() WHERE order_id = ?');
     $dStmt->execute([$order_id]);
+  }
 
-    $getBuyer = $pdo->prepare('SELECT buyer_id, order_number FROM orders WHERE id = ?');
-    $getBuyer->execute([$order_id]);
-    $buyer = $getBuyer->fetch(PDO::FETCH_ASSOC);
-    if ($buyer) {
+  // Notify buyer on EVERY order status change
+  $getBuyer = $pdo->prepare('SELECT buyer_id, order_number FROM orders WHERE id = ?');
+  $getBuyer->execute([$order_id]);
+  $buyer = $getBuyer->fetch(PDO::FETCH_ASSOC);
+  if ($buyer) {
+    $ordRef = $buyer['order_number'] ?: ('#' . $order_id);
+    $statusMsgs = [
+      'confirmed'        => ['Order Confirmed (' . $ordRef . ')', 'The seller has confirmed your order and is getting it ready.'],
+      'packed'           => ['Order Accepted & Packed (' . $ordRef . ')', 'Your order is packed and ready for rider pickup!'],
+      'out_for_delivery' => ['Out for Delivery (' . $ordRef . ')', 'Your rider has picked up your order and is on the way!'],
+      'delivered'        => ['Order Delivered (' . $ordRef . ')', 'Your order has been delivered! You can now leave a verified review.'],
+      'cancelled'        => ['Order Cancelled (' . $ordRef . ')', 'Your order status has been updated to cancelled.'],
+    ];
+    if (isset($statusMsgs[$status])) {
       $notif = $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, ?)');
       $notif->execute([
         $buyer['buyer_id'],
         ROLE_USER,
-        'Order Delivered',
-        'Your order ' . ($buyer['order_number'] ?: '#' . $order_id) . ' has been delivered!',
+        $statusMsgs[$status][0],
+        $statusMsgs[$status][1],
         'pages/users/userTransactions.html',
       ]);
+    }
+
+    // When Seller marks an order as packed (ready for rider pickup), notify ALL active online riders (first-come, first-served)
+    if ($status === 'packed') {
+      $oMeta = $pdo->prepare('SELECT fulfillment, delivery_address FROM orders WHERE id = ? LIMIT 1');
+      $oMeta->execute([$order_id]);
+      $meta = $oMeta->fetch(PDO::FETCH_ASSOC);
+      if ($meta && ($meta['fulfillment'] ?? '') === 'rider') {
+        $dest = trim((string)($meta['delivery_address'] ?? 'Laguna'));
+        $pdo->prepare(
+          'INSERT INTO notifications (user_id, role_id, title, body, link)
+           SELECT u.id, ?, ?, ?, "pages/riders/riderAvailableOrders.html"
+           FROM users u
+           WHERE u.role_id = ? AND u.is_active = 1 AND u.is_available = 1'
+        )->execute([
+          ROLE_RIDER,
+          'New Delivery Available (' . $ordRef . ')',
+          'A packed order to ' . $dest . ' is ready to claim (first-come, first-served).',
+          ROLE_RIDER,
+        ]);
+      }
     }
   }
 

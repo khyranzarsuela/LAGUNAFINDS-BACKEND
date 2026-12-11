@@ -19,7 +19,7 @@ if (isset($_GET['id']) && (int)$_GET['id'] > 0) {
     $stmt = $pdo->prepare(
         'SELECT p.id, p.seller_id, p.municipality_id, p.category_id, p.name, p.description, p.price, p.stock,
                 c.name AS category, p.badge, p.bg_gradient, p.is_active, p.created_at,
-                m.name AS municipality_name, m.signature_product,
+                m.name AS municipality_name, m.signature_product, m.local_history AS municipality_history,
                 u.first_name, u.last_name, u.shop_name, u.pickup_address, u.maker_story, u.phone AS seller_phone,
                 sm.name AS seller_municipality
          FROM products p
@@ -114,8 +114,9 @@ if (isset($_GET['id']) && (int)$_GET['id'] > 0) {
         'product' => [
             'id'                => (int)$row['id'],
             'seller_id'         => (int)$row['seller_id'],
-            'municipality_id'   => (int)$row['municipality_id'],
-            'municipality_name' => $row['municipality_name'],
+            'municipality_id'      => (int)$row['municipality_id'],
+            'municipality_name'    => $row['municipality_name'],
+            'municipality_history' => $row['municipality_history'] ?? null,
             'category_id'       => $row['category_id'] !== null ? (int)$row['category_id'] : null,
             'name'              => $row['name'],
             'description'       => $row['description'],

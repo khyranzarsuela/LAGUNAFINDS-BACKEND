@@ -28,6 +28,7 @@ RUN mkdir -p /var/www/html/uploads/products \
              /var/www/html/uploads/receipts \
              /var/www/html/uploads/pod \
              /var/www/html/uploads/reviews \
+             /var/www/html/uploads/heritage \
     && chown -R www-data:www-data /var/www/html/uploads \
     && chmod -R 755 /var/www/html/uploads
 

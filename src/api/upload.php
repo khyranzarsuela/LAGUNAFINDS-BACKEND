@@ -5,7 +5,7 @@
 require_once __DIR__ . '/../config/config.php';
 
 start_session();
-require_user();
+$u = require_user();
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     json_err('Method not allowed', 405);
@@ -21,10 +21,23 @@ if ((int)$file['size'] > $maxBytes) {
     json_err('Image must be 5 MB or smaller.', 400);
 }
 
-$allowedFolders = ['products', 'receipts', 'pod', 'reviews', 'municipalities'];
+$allowedFolders = ['products', 'receipts', 'pod', 'reviews', 'municipalities', 'heritage'];
 $folder = strtolower(trim((string)($_POST['folder'] ?? $_GET['folder'] ?? 'products')));
 if (!in_array($folder, $allowedFolders, true)) {
-    $folder = 'products';
+    json_err('Invalid upload target folder.', 400);
+}
+
+// Strict folder-level active-role RBAC enforcement
+$folderRoles = [
+    'municipalities' => [ROLE_ADMIN],
+    'heritage'       => [ROLE_ADMIN],
+    'products'       => [ROLE_SELLER],
+    'pod'            => [ROLE_RIDER],
+    'receipts'       => [ROLE_USER],
+    'reviews'        => [ROLE_USER],
+];
+if (!in_array((int)$u['role_id'], $folderRoles[$folder], true)) {
+    json_err('Forbidden upload folder for active role: ' . $u['role_name'], 403);
 }
 
 $finfo = new finfo(FILEINFO_MIME_TYPE);

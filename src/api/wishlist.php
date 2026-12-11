@@ -8,6 +8,9 @@ require __DIR__ . '/../config/config.php';
 $u  = current_user();
 $gt = guest_token();
 
+if ($u && ($u['role'] ?? '') !== 'buyer') {
+    json_err('Wishlist is only available in Buyer mode.', 403);
+}
 if (!$u && !$gt) json_err('Missing guest token', 400);
 
 $pdo    = db();

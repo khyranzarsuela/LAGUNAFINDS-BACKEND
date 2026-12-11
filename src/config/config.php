@@ -42,19 +42,21 @@ function handle_db_exception(PDOException $e): never {
     }
 
     error_log('[LagunaFinds DB Error] [' . $sqlState . '/' . $driverCode . '] ' . $e->getMessage());
+    $isDebug = in_array(strtolower((string)(env_val('APP_DEBUG') ?? '')), ['1', 'true', 'yes'], true);
     $safeDetail = DB_PASS !== '' ? str_replace(DB_PASS, '***', $e->getMessage()) : $e->getMessage();
     $hint = match ($driverCode) {
-        1045 => 'Database authentication failed (' . $safeDetail . ') [user=' . DB_USER . ', host=' . DB_HOST . ':' . DB_PORT . ', ssl=' . (DB_SSL ? 'on' : 'off') . ', pass_len=' . strlen(DB_PASS) . '].',
-        1049 => 'Unknown database "' . DB_NAME . '". Make sure DB_NAME matches the imported schema (lagunafinds).',
-        2002 => 'Cannot reach database host ' . DB_HOST . ':' . DB_PORT . '. Check DB_HOST and DB_PORT.',
-        3159 => 'Database requires SSL. Set DB_SSL=1 in environment variables.',
-        1146 => 'Database table or view is missing. Import lagunafinds_normalized_schema.sql and 007_views_triggers_procedures.sql.',
-        default => 'Database error (' . ($sqlState ?: 'DB') . '/' . $driverCode . '): ' . $safeDetail,
+        1045 => 'Database authentication failed. Please contact the system administrator.',
+        1049 => 'Database schema is unavailable. Please contact the system administrator.',
+        2002 => 'Database service is temporarily unreachable. Please try again shortly.',
+        3159 => 'Secure database connection required. Please contact the system administrator.',
+        1146 => 'Required database table or view is missing. Please import the latest LagunaFinds SQL migrations.',
+        default => 'A database error occurred while processing your request. Please try again.',
     };
-    json_out([
-        'ok'    => false,
-        'error' => $hint,
-    ], 500);
+    $payload = ['ok' => false, 'error' => $hint];
+    if ($isDebug) {
+        $payload['debug'] = '[' . ($sqlState ?: 'DB') . '/' . $driverCode . '] ' . $safeDetail;
+    }
+    json_out($payload, 500);
 }
 
 // Return clean JSON errors instead of raw HTML stack traces
@@ -134,6 +136,158 @@ const ROLE_SELLER = 2;
 const ROLE_USER   = 3;
 const ROLE_RIDER  = 4;
 
+function role_slug_to_id(string $slug): int {
+    return match (strtolower(trim($slug))) {
+        'admin'          => ROLE_ADMIN,
+        'seller'         => ROLE_SELLER,
+        'buyer', 'user'  => ROLE_USER,
+        'rider'          => ROLE_RIDER,
+        default          => 0,
+    };
+}
+
+function role_id_to_slug(int $id): string {
+    return match ($id) {
+        ROLE_ADMIN  => 'admin',
+        ROLE_SELLER => 'seller',
+        ROLE_RIDER  => 'rider',
+        default     => 'buyer',
+    };
+}
+
+function role_id_to_name(int $id): string {
+    return match ($id) {
+        ROLE_ADMIN  => 'Admin',
+        ROLE_SELLER => 'Seller',
+        ROLE_RIDER  => 'Rider',
+        default     => 'User',
+    };
+}
+
+function has_user_roles_table(PDO $pdo): bool {
+    static $exists = null;
+    if ($exists === null) {
+        try {
+            $exists = (bool)$pdo->query("SHOW TABLES LIKE 'user_roles'")->fetch();
+        } catch (Throwable $e) {
+            $exists = false;
+        }
+    }
+    return $exists;
+}
+
+function has_seller_status_col(PDO $pdo): bool {
+    static $exists = null;
+    if ($exists === null) {
+        try {
+            $exists = (bool)$pdo->query("SHOW COLUMNS FROM users LIKE 'seller_status'")->fetch();
+        } catch (Throwable $e) {
+            $exists = false;
+        }
+    }
+    return $exists;
+}
+
+/**
+ * SQL predicate matching any verified seller (either registered as Seller OR Buyer upgraded via Shop Verification).
+ */
+function verified_seller_where_sql(PDO $pdo, string $alias = 'u'): string {
+    if (has_user_roles_table($pdo) && has_seller_status_col($pdo)) {
+        return "({$alias}.role_id = " . ROLE_SELLER . " OR {$alias}.seller_status = 'verified' OR EXISTS (SELECT 1 FROM user_roles _ur WHERE _ur.user_id = {$alias}.id AND _ur.role_id = " . ROLE_SELLER . "))";
+    }
+    if (has_seller_status_col($pdo)) {
+        return "({$alias}.role_id = " . ROLE_SELLER . " OR {$alias}.seller_status = 'verified')";
+    }
+    return "({$alias}.role_id = " . ROLE_SELLER . ")";
+}
+
+/**
+ * Returns the ordered array of eligible role slugs for a user.
+ * - Admins strictly get ['admin'] (never eligible for account switching).
+ * - Non-admins always include 'buyer' plus any verified secondary role ('seller' or 'rider').
+ */
+function user_eligible_roles(PDO $pdo, int $uid, int $primaryRoleId, int $isActive = 1, string $sellerStatus = 'none'): array {
+    if ($primaryRoleId === ROLE_ADMIN) {
+        return ['admin'];
+    }
+
+    $slugs = [];
+    if (has_user_roles_table($pdo)) {
+        try {
+            $stmt = $pdo->prepare(
+                'SELECT r.slug
+                 FROM user_roles ur
+                 INNER JOIN roles r ON r.id = ur.role_id
+                 WHERE ur.user_id = ?
+                 ORDER BY ur.role_id ASC'
+            );
+            $stmt->execute([$uid]);
+            foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $s) {
+                $norm = strtolower((string)$s);
+                if ($norm !== '' && $norm !== 'admin' && !in_array($norm, $slugs, true)) {
+                    $slugs[] = $norm;
+                }
+            }
+        } catch (Throwable $e) {
+            $slugs = [];
+        }
+    }
+
+    if (empty($slugs)) {
+        $slugs[] = 'buyer';
+        if ($primaryRoleId === ROLE_SELLER && $isActive) {
+            $slugs[] = 'seller';
+        } elseif ($primaryRoleId === ROLE_RIDER && $isActive) {
+            $slugs[] = 'rider';
+        }
+    } else {
+        if (!in_array('buyer', $slugs, true)) {
+            array_unshift($slugs, 'buyer');
+        }
+        if ($primaryRoleId === ROLE_SELLER && $isActive && !in_array('seller', $slugs, true)) {
+            $slugs[] = 'seller';
+        }
+        if ($primaryRoleId === ROLE_RIDER && $isActive && !in_array('rider', $slugs, true)) {
+            $slugs[] = 'rider';
+        }
+    }
+
+    if ($sellerStatus === 'verified' && !in_array('seller', $slugs, true) && !in_array('rider', $slugs, true)) {
+        $slugs[] = 'seller';
+    }
+
+    // Keep clean canonical order: buyer first, then seller/rider
+    $order = ['buyer' => 1, 'seller' => 2, 'rider' => 3];
+    usort($slugs, fn($a, $b) => ($order[$a] ?? 9) <=> ($order[$b] ?? 9));
+    return array_values(array_unique($slugs));
+}
+
+/**
+ * Resolves the user's currently active role from explicit override, $_SESSION['active_role'], or primary role default.
+ */
+function resolve_active_role(array $eligibleRoles, int $primaryRoleId, ?string $preferred = null): string {
+    if ($primaryRoleId === ROLE_ADMIN) {
+        return 'admin';
+    }
+    if ($preferred !== null) {
+        $prefNorm = strtolower(trim($preferred));
+        if ($prefNorm === 'user') $prefNorm = 'buyer';
+        if (in_array($prefNorm, $eligibleRoles, true)) {
+            return $prefNorm;
+        }
+    }
+    $sessRole = isset($_SESSION['active_role']) ? strtolower(trim((string)$_SESSION['active_role'])) : '';
+    if ($sessRole === 'user') $sessRole = 'buyer';
+    if ($sessRole !== '' && in_array($sessRole, $eligibleRoles, true)) {
+        return $sessRole;
+    }
+    $primarySlug = role_id_to_slug($primaryRoleId);
+    if (in_array($primarySlug, $eligibleRoles, true)) {
+        return $primarySlug;
+    }
+    return 'buyer';
+}
+
 function start_session(): void {
     if (session_status() === PHP_SESSION_NONE) {
         $fwdProto = strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
@@ -153,15 +307,20 @@ function start_session(): void {
 
 function set_user_session(array $user): void {
     start_session();
-    $_SESSION['logged_in'] = true;
-    $_SESSION['uid']       = (int)$user['id'];
-    $_SESSION['user_id']   = (int)$user['id'];
-    $_SESSION['username']  = (string)($user['username'] ?? '');
-    $_SESSION['email']     = (string)$user['email'];
-    $_SESSION['name']      = (string)$user['name'];
-    $_SESSION['role_id']   = (int)$user['role_id'];
-    $_SESSION['role']      = (string)$user['role'];
-    $_SESSION['role_name'] = (string)$user['role_name'];
+    $activeRole   = (string)($user['active_role'] ?? $user['role'] ?? 'buyer');
+    $activeRoleId = (int)($user['active_role_id'] ?? $user['role_id'] ?? ROLE_USER);
+    $_SESSION['logged_in']     = true;
+    $_SESSION['uid']           = (int)$user['id'];
+    $_SESSION['user_id']       = (int)$user['id'];
+    $_SESSION['username']      = (string)($user['username'] ?? '');
+    $_SESSION['email']         = (string)$user['email'];
+    $_SESSION['name']          = (string)$user['name'];
+    $_SESSION['role_id']       = $activeRoleId;
+    $_SESSION['role']          = $activeRole;
+    $_SESSION['active_role']   = $activeRole;
+    $_SESSION['roles']         = is_array($user['roles'] ?? null) ? $user['roles'] : [$activeRole];
+    $_SESSION['seller_status'] = (string)($user['seller_status'] ?? 'none');
+    $_SESSION['role_name']     = (string)($user['role_name'] ?? role_id_to_name($activeRoleId));
 }
 
 function clear_user_session(): void {
@@ -236,30 +395,50 @@ function guest_token(): ?string {
     return ($t && preg_match('/^[a-zA-Z0-9_-]{8,64}$/', $t)) ? $t : null;
 }
 
-// Current session user (or null)
-function current_user(): ?array {
+// Current session user (or null) — exposes active_role as role/role_id so require_role() enforces strict active-role RBAC
+function current_user(bool $refresh = false): ?array {
     start_session();
     $uid = $_SESSION['user_id'] ?? $_SESSION['uid'] ?? null;
     if (empty($uid)) return null;
 
     static $cachedUid = null;
     static $user = null;
-    if ($cachedUid !== (int)$uid) {
+    if ($refresh || $cachedUid !== (int)$uid) {
         $cachedUid = (int)$uid;
-        $stmt = db()->prepare(
-            'SELECT u.id, u.first_name, u.last_name, u.username, u.email, u.role_id,
-                    r.slug AS role, r.name AS role_name,
-                    u.municipality_id, u.is_active, u.address, u.vehicle_type, u.vehicle_id
+        $pdo = db();
+        $sellerCol = has_seller_status_col($pdo) ? 'u.seller_status,' : '"none" AS seller_status,';
+        $stmt = $pdo->prepare(
+            "SELECT u.id, u.first_name, u.last_name, u.username, u.email, u.role_id,
+                    r.slug AS primary_role, r.name AS primary_role_name,
+                    u.municipality_id, u.is_active, {$sellerCol}
+                    u.address, u.vehicle_type, u.vehicle_id, u.shop_name
              FROM users u
              INNER JOIN roles r ON r.id = u.role_id
-             WHERE u.id = ?'
+             WHERE u.id = ?"
         );
         $stmt->execute([$cachedUid]);
         $row = $stmt->fetch() ?: null;
         if ($row) {
-            $row['id'] = (int)$row['id'];
-            $row['role_id'] = (int)$row['role_id'];
-            $row['is_active'] = (int)$row['is_active'];
+            $primaryRoleId = (int)$row['role_id'];
+            $isActive      = (int)$row['is_active'];
+            $sellerStatus  = (string)($row['seller_status'] ?? 'none');
+            if ($primaryRoleId === ROLE_SELLER && $isActive && $sellerStatus === 'none') {
+                $sellerStatus = 'verified';
+            }
+            $eligibleRoles = user_eligible_roles($pdo, (int)$row['id'], $primaryRoleId, $isActive, $sellerStatus);
+            $activeRole    = resolve_active_role($eligibleRoles, $primaryRoleId);
+            $activeRoleId  = role_slug_to_id($activeRole);
+
+            $row['id']              = (int)$row['id'];
+            $row['primary_role_id'] = $primaryRoleId;
+            $row['roles']           = $eligibleRoles;
+            $row['active_role']     = $activeRole;
+            $row['active_role_id']  = $activeRoleId;
+            $row['role']            = $activeRole;
+            $row['role_id']         = $activeRoleId;
+            $row['role_name']       = role_id_to_name($activeRoleId);
+            $row['seller_status']   = $sellerStatus;
+            $row['is_active']       = $isActive;
         }
         $user = $row;
     }

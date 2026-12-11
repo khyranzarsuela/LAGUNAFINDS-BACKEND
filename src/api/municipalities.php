@@ -1,7 +1,7 @@
 <?php
 // ===== Public Municipalities API =====
 // GET /src/api/municipalities.php             -> all 29 Laguna municipalities with product & seller counts
-// GET /src/api/municipalities.php?id=18       -> single municipality + its shops + active products
+// GET /src/api/municipalities.php?id=18       -> single municipality + landmarks + shops + active products
 // GET /src/api/municipalities.php?name=Paete  -> lookup by municipality name
 require_once __DIR__ . '/../config/config.php';
 
@@ -11,17 +11,29 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
 
 $pdo = db();
 
+// Check if migration 009 columns exist (graceful fallback before import)
+$hasDetails = false;
+try {
+    $colChk = $pdo->query("SHOW COLUMNS FROM municipalities LIKE 'founded_year'");
+    $hasDetails = (bool)$colChk->fetch();
+} catch (Throwable $e) {
+    $hasDetails = false;
+}
+
+$detailCols = $hasDetails ? 'founded_year, tagline, ' : '';
+$detailColsAlias = $hasDetails ? 'm.founded_year, m.tagline, ' : '';
+
 // ---------- SINGLE MUNICIPALITY ----------
 $id   = isset($_GET['id']) ? (int)$_GET['id'] : 0;
 $name = trim((string)($_GET['name'] ?? ''));
 
 if ($id > 0 || $name !== '') {
     if ($id > 0) {
-        $stmt = $pdo->prepare('SELECT id, name, signature_product, products, image_url FROM municipalities WHERE id = ? LIMIT 1');
+        $stmt = $pdo->prepare("SELECT id, name, classification, town_tag, {$detailCols}signature_product, products, local_history, image_url FROM municipalities WHERE id = ? LIMIT 1");
         $stmt->execute([$id]);
     } else {
         $norm = preg_replace('/^sta\.?\s+/i', 'Santa ', $name);
-        $stmt = $pdo->prepare('SELECT id, name, signature_product, products, image_url FROM municipalities WHERE LOWER(name) = LOWER(?) LIMIT 1');
+        $stmt = $pdo->prepare("SELECT id, name, classification, town_tag, {$detailCols}signature_product, products, local_history, image_url FROM municipalities WHERE LOWER(name) = LOWER(?) LIMIT 1");
         $stmt->execute([$norm]);
     }
     $muni = $stmt->fetch();
@@ -31,18 +43,51 @@ if ($id > 0 || $name !== '') {
 
     $muniId = (int)$muni['id'];
 
-    // Active sellers in this municipality
+    // Heritage landmarks tied to this municipality
+    $landmarks = [];
+    try {
+        $lmStmt = $pdo->prepare(
+            'SELECT id, name, subtitle, description, image_url, is_featured, sort_order
+             FROM heritage_landmarks
+             WHERE municipality_id = ?
+             ORDER BY is_featured DESC, sort_order ASC, id ASC'
+        );
+        $lmStmt->execute([$muniId]);
+        $landmarks = array_map(fn($l) => [
+            'id'          => (int)$l['id'],
+            'name'        => $l['name'],
+            'subtitle'    => $l['subtitle'],
+            'description' => $l['description'],
+            'image_url'   => $l['image_url'],
+            'is_featured' => (int)$l['is_featured'] === 1,
+        ], $lmStmt->fetchAll());
+    } catch (Throwable $e) {
+        $landmarks = [];
+    }
+
+    // Active sellers/shops in this municipality (including verified Buyer-turned-Sellers)
+    $verifiedSellerSql = verified_seller_where_sql($pdo, 'u');
     $shopStmt = $pdo->prepare(
-        'SELECT u.id, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS seller_name,
+        "SELECT u.id, TRIM(CONCAT(u.first_name, ' ', u.last_name)) AS seller_name,
                 u.shop_name, u.pickup_address, u.maker_story,
-                COUNT(p.id) AS product_count
+                COUNT(DISTINCT p.id) AS product_count,
+                (SELECT pi.image_url
+                 FROM product_images pi
+                 INNER JOIN products p2 ON p2.id = pi.product_id
+                 WHERE p2.seller_id = u.id AND p2.is_active = 1 AND p2.deleted_at IS NULL
+                 ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC
+                 LIMIT 1) AS cover_image,
+                (SELECT ROUND(AVG(r.rating), 1)
+                 FROM reviews r
+                 INNER JOIN products p3 ON p3.id = r.product_id
+                 WHERE p3.seller_id = u.id) AS avg_rating
          FROM users u
          LEFT JOIN products p ON p.seller_id = u.id AND p.is_active = 1 AND p.deleted_at IS NULL
-         WHERE u.role_id = ? AND u.is_active = 1 AND u.municipality_id = ?
+         WHERE {$verifiedSellerSql} AND u.is_active = 1 AND u.municipality_id = ?
          GROUP BY u.id
-         ORDER BY product_count DESC, u.shop_name ASC'
+         ORDER BY product_count DESC, u.shop_name ASC"
     );
-    $shopStmt->execute([ROLE_SELLER, $muniId]);
+    $shopStmt->execute([$muniId]);
     $shops = array_map(fn($s) => [
         'id'             => (int)$s['id'],
         'shop_name'      => $s['shop_name'] ?: $s['seller_name'],
@@ -50,6 +95,8 @@ if ($id > 0 || $name !== '') {
         'pickup_address' => $s['pickup_address'],
         'maker_story'    => $s['maker_story'],
         'product_count'  => (int)$s['product_count'],
+        'cover_image'    => $s['cover_image'] ?: ($muni['image_url'] ?? null),
+        'avg_rating'     => $s['avg_rating'] !== null ? (float)$s['avg_rating'] : null,
     ], $shopStmt->fetchAll());
 
     // Active products tagged with this municipality
@@ -84,29 +131,41 @@ if ($id > 0 || $name !== '') {
         'municipality' => [
             'id'                => $muniId,
             'name'              => $muni['name'],
+            'classification'    => $muni['classification'] ?? 'municipality',
+            'town_tag'          => $muni['town_tag'] ?? 'general',
+            'founded_year'      => $muni['founded_year'] ?? null,
+            'tagline'           => $muni['tagline'] ?? null,
             'signature_product' => $muni['signature_product'],
             'featured_products' => $muni['products'],
+            'local_history'     => $muni['local_history'] ?? null,
             'image_url'         => $muni['image_url'] ?? null,
         ],
-        'shops'    => $shops,
-        'products' => $products,
+        'landmarks' => $landmarks,
+        'shops'     => $shops,
+        'products'  => $products,
     ]);
 }
 
 // ---------- LIST ALL MUNICIPALITIES ----------
-$stmt = $pdo->prepare(
-    'SELECT m.id, m.name, m.signature_product, m.products, m.image_url,
+$verifiedSellerSql = verified_seller_where_sql($pdo, 'u');
+$stmt = $pdo->query(
+    "SELECT m.id, m.name, m.classification, m.town_tag, {$detailColsAlias}m.signature_product, m.products, m.local_history, m.image_url,
             (SELECT COUNT(*) FROM products p WHERE p.municipality_id = m.id AND p.is_active = 1 AND p.deleted_at IS NULL) AS product_count,
-            (SELECT COUNT(*) FROM users u WHERE u.municipality_id = m.id AND u.role_id = ? AND u.is_active = 1) AS seller_count
+            (SELECT COUNT(*) FROM users u WHERE u.municipality_id = m.id AND {$verifiedSellerSql} AND u.is_active = 1) AS seller_count
      FROM municipalities m
-     ORDER BY m.name ASC'
+     ORDER BY m.name ASC"
 );
-$stmt->execute([ROLE_SELLER]);
 $rows = array_map(fn($r) => [
     'id'                => (int)$r['id'],
     'name'              => $r['name'],
+    'classification'    => $r['classification'] ?? 'municipality',
+    'town_tag'          => $r['town_tag'] ?? 'general',
+    'founded_year'      => $r['founded_year'] ?? null,
+    'tagline'           => $r['tagline'] ?? null,
     'signature_product' => $r['signature_product'],
     'featured_products' => $r['products'],
+    'products'          => $r['products'],
+    'local_history'     => $r['local_history'] ?? null,
     'image_url'         => $r['image_url'] ?? null,
     'product_count'     => (int)$r['product_count'],
     'seller_count'      => (int)$r['seller_count'],

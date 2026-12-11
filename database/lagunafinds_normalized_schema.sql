@@ -1,6 +1,6 @@
 -- ============================================================
--- LagunaFinds — Consolidated Normalized MySQL Schema (14 Tables)
--- Combines base schema + migrations 001 through 006.
+-- LagunaFinds — Consolidated Normalized MySQL Schema (17 Tables)
+-- Combines base schema + migrations 001 through 011.
 -- Ready for clean installation, submission, and ERD generation
 -- in MySQL Workbench (Database -> Reverse Engineer) or phpMyAdmin Designer.
 --
@@ -17,6 +17,9 @@ USE lagunafinds;
 
 SET FOREIGN_KEY_CHECKS = 0;
 
+DROP TABLE IF EXISTS user_roles;
+DROP TABLE IF EXISTS heritage_landmarks;
+DROP TABLE IF EXISTS laguna_history_events;
 DROP TABLE IF EXISTS notifications;
 DROP TABLE IF EXISTS wishlists;
 DROP TABLE IF EXISTS reviews;
@@ -40,8 +43,13 @@ SET FOREIGN_KEY_CHECKS = 1;
 CREATE TABLE municipalities (
   id                INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   name              VARCHAR(60)  NOT NULL UNIQUE,
+  classification    ENUM('city','municipality') NOT NULL DEFAULT 'municipality',
+  town_tag          ENUM('heritage','crafts','delicacies','general') NOT NULL DEFAULT 'general',
+  founded_year      VARCHAR(20)  DEFAULT NULL,
+  tagline           VARCHAR(180) DEFAULT NULL,
   signature_product VARCHAR(120) DEFAULT NULL,
   products          TEXT         DEFAULT NULL,
+  local_history     TEXT         DEFAULT NULL,
   image_url         VARCHAR(255) DEFAULT NULL,
   created_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
@@ -86,6 +94,8 @@ CREATE TABLE users (
   maker_story     TEXT         DEFAULT NULL,
   avatar_url      VARCHAR(255) DEFAULT NULL,
   is_active       TINYINT(1)   NOT NULL DEFAULT 1,
+  approval_status ENUM('approved','pending','rejected') NOT NULL DEFAULT 'approved',
+  seller_status   ENUM('none','pending','verified','rejected') NOT NULL DEFAULT 'none',
   is_available    TINYINT(1)   NOT NULL DEFAULT 1,
   created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -285,6 +295,63 @@ CREATE TABLE notifications (
   CONSTRAINT fk_notifications_role FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
+-- ------------------------------------------------------------
+-- 15. Laguna History Events (provincial timeline linked to towns & admin)
+-- ------------------------------------------------------------
+CREATE TABLE laguna_history_events (
+  id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  era             ENUM('spanish','rizal','revolution','crafts') NOT NULL DEFAULT 'spanish',
+  year_label      VARCHAR(60)  NOT NULL,
+  title           VARCHAR(160) NOT NULL,
+  description     TEXT         NOT NULL,
+  municipality_id INT UNSIGNED DEFAULT NULL,
+  sort_order      INT UNSIGNED NOT NULL DEFAULT 0,
+  is_active       TINYINT(1)   NOT NULL DEFAULT 1,
+  created_by      INT UNSIGNED DEFAULT NULL,
+  created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_history_era_sort (era, is_active, sort_order),
+  INDEX idx_history_municipality (municipality_id),
+  INDEX idx_history_created_by (created_by),
+  CONSTRAINT fk_history_municipality FOREIGN KEY (municipality_id) REFERENCES municipalities(id) ON DELETE SET NULL,
+  CONSTRAINT fk_history_created_by   FOREIGN KEY (created_by)      REFERENCES users(id)          ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+-- ------------------------------------------------------------
+-- 16. Heritage Landmarks (featured landmarks linked to towns & admin)
+-- ------------------------------------------------------------
+CREATE TABLE heritage_landmarks (
+  id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  municipality_id INT UNSIGNED NOT NULL,
+  name            VARCHAR(120) NOT NULL,
+  subtitle        VARCHAR(140) DEFAULT NULL,
+  description     TEXT         DEFAULT NULL,
+  image_url       VARCHAR(255) DEFAULT NULL,
+  is_featured     TINYINT(1)   NOT NULL DEFAULT 1,
+  sort_order      INT UNSIGNED NOT NULL DEFAULT 0,
+  created_by      INT UNSIGNED DEFAULT NULL,
+  created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_landmarks_featured (is_featured, sort_order),
+  INDEX idx_landmarks_municipality (municipality_id),
+  INDEX idx_landmarks_created_by (created_by),
+  CONSTRAINT fk_landmarks_municipality FOREIGN KEY (municipality_id) REFERENCES municipalities(id) ON DELETE RESTRICT,
+  CONSTRAINT fk_landmarks_created_by   FOREIGN KEY (created_by)      REFERENCES users(id)          ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+-- ------------------------------------------------------------
+-- 17. User Roles (3NF multi-role junction table for RBAC & Account Switching)
+-- ------------------------------------------------------------
+CREATE TABLE user_roles (
+  user_id    INT UNSIGNED     NOT NULL,
+  role_id    TINYINT UNSIGNED NOT NULL,
+  granted_at TIMESTAMP        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, role_id),
+  INDEX idx_user_roles_role (role_id),
+  CONSTRAINT fk_user_roles_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT fk_user_roles_role FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
 -- ============================================================
 -- SEED DATA
 -- ============================================================
@@ -360,6 +427,22 @@ VALUES
     '$2y$10$.SUO9.b2i7QZhIkxm9zvvOmZXImKY590ZZ0QEEZ5Gn/nunk/F8UXe',
     4, 11, '88 Lopez Ave, Los Baños, Laguna', 'motorcycle', 'MC 1234', NULL, NULL, NULL
   );
+
+-- Seed multi-role RBAC eligibility & verified seller status for demo accounts
+UPDATE users SET seller_status = 'verified' WHERE username = 'seller';
+
+INSERT INTO user_roles (user_id, role_id)
+SELECT id, 1 FROM users WHERE username = 'admin'
+UNION ALL
+SELECT id, 3 FROM users WHERE username = 'seller'
+UNION ALL
+SELECT id, 2 FROM users WHERE username = 'seller'
+UNION ALL
+SELECT id, 3 FROM users WHERE username = 'buyer'
+UNION ALL
+SELECT id, 3 FROM users WHERE username = 'rider'
+UNION ALL
+SELECT id, 4 FROM users WHERE username = 'rider';
 
 INSERT INTO vouchers
   (code, description, discount_type, discount_value, min_spend, max_discount, usage_limit, expires_at, is_active)

@@ -93,14 +93,14 @@ if ($method === 'GET') {
             'logged_in'           => (bool)$user,
             'has_reviewed'        => $hasReviewed,
             'has_delivered_order' => $hasDeliveredOrder,
-            'can_review'          => (bool)$user && !$hasReviewed,
+            'can_review'          => (bool)$user && (($user['role'] ?? '') === 'buyer') && !$hasReviewed,
         ],
     ]);
 }
 
-// ---------- POST REVIEW ----------
+// ---------- POST REVIEW (BUYER MODE ONLY) ----------
 if ($method === 'POST') {
-    $user = require_user();
+    $user = require_role(ROLE_USER);
     $b    = body();
 
     $productId = (int)($b['product_id'] ?? 0);

@@ -7,7 +7,7 @@
 require_once __DIR__ . '/../config/config.php';
 
 start_session();
-$user   = require_user();
+$user   = require_role(ROLE_USER);
 $userId = (int)$user['id'];
 $pdo    = db();
 $method = $_SERVER['REQUEST_METHOD'];

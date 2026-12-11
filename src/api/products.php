@@ -8,7 +8,7 @@ header('Content-Type: application/json; charset=utf-8');
 
 start_session();
 
-$user    = require_role('seller', 'admin');
+$user    = require_role(ROLE_SELLER);
 $user_id = (int)$user['id'];
 $role    = $user['role'];
 $pdo     = db();
