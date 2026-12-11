@@ -57,7 +57,7 @@ function find_delivered_order_id(PDO $pdo, int $userId, int $productId): ?int {
         'SELECT o.id
          FROM orders o
          INNER JOIN order_items oi ON oi.order_id = o.id
-         WHERE o.buyer_id = ? AND oi.product_id = ? AND o.status = "delivered"
+         WHERE o.buyer_id = ? AND oi.product_id = ? AND o.status = \'delivered\'
          ORDER BY o.placed_at DESC
          LIMIT 1'
     );

@@ -14,7 +14,7 @@ $method  = $_SERVER['REQUEST_METHOD'];
 function hydrate_delivery_rows(PDO $pdo, array $rows): array {
     if (!$rows) return [];
     $itemStmt = $pdo->prepare(
-        'SELECT oi.quantity, p.name, u.shop_name, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS seller_name,
+        'SELECT oi.quantity, p.name, u.shop_name, TRIM(CONCAT(u.first_name, \' \', u.last_name)) AS seller_name,
                 m.name AS pickup_municipality
          FROM order_items oi
          INNER JOIN products p ON p.id = oi.product_id
@@ -69,7 +69,7 @@ if ($method === 'GET') {
     $activeStmt = $pdo->prepare(
         'SELECT *
          FROM vw_rider_delivery_summary
-         WHERE rider_id = ? AND delivery_status <> "delivered" AND order_status <> "cancelled"
+         WHERE rider_id = ? AND delivery_status <> \'delivered\' AND order_status <> \'cancelled\'
          ORDER BY assigned_at DESC'
     );
     $activeStmt->execute([$riderId]);
@@ -79,7 +79,7 @@ if ($method === 'GET') {
     $availStmt = $pdo->query(
         'SELECT *
          FROM vw_rider_delivery_summary
-         WHERE rider_id IS NULL AND fulfillment = "rider" AND order_status = "packed"
+         WHERE rider_id IS NULL AND fulfillment = \'rider\' AND order_status = \'packed\'
          ORDER BY placed_at ASC
          LIMIT 25'
     );
@@ -89,7 +89,7 @@ if ($method === 'GET') {
     $histStmt = $pdo->prepare(
         'SELECT *
          FROM vw_rider_delivery_summary
-         WHERE rider_id = ? AND delivery_status = "delivered"
+         WHERE rider_id = ? AND delivery_status = \'delivered\'
          ORDER BY delivered_at DESC
          LIMIT 25'
     );

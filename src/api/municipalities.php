@@ -104,7 +104,7 @@ if ($id > 0 || $name !== '') {
         'SELECT p.id, p.seller_id, p.name, p.description, p.price, p.stock, c.name AS category,
                 p.badge, p.bg_gradient,
                 (SELECT pi.image_url FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS image_url,
-                u.shop_name, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS seller_name
+                u.shop_name, TRIM(CONCAT(u.first_name, \' \', u.last_name)) AS seller_name
          FROM products p
          INNER JOIN users u ON u.id = p.seller_id
          LEFT JOIN categories c ON c.id = p.category_id

@@ -108,10 +108,10 @@ if ($action === 'register' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($needsApproval) {
         $roleLabel = $roleId === ROLE_SELLER ? 'Seller' : 'Rider';
         db()->prepare(
-            'INSERT INTO notifications (user_id, role_id, title, body, link)
-             SELECT u.id, ?, ?, ?, "pages/admin/adminUsersSellers.html?tab=pending"
+            "INSERT INTO notifications (user_id, role_id, title, body, link)
+             SELECT u.id, ?, ?, ?, 'pages/admin/adminUsersSellers.html?tab=pending'
              FROM users u
-             WHERE u.role_id = ? AND u.is_active = 1'
+             WHERE u.role_id = ? AND u.is_active = 1"
         )->execute([
             ROLE_ADMIN,
             'New ' . $roleLabel . ' Application',
@@ -276,10 +276,10 @@ if ($action === 'apply_seller' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     // Notify all active Admins so they can review & verify the new shop
     $applicantName = trim($u['first_name'] . ' ' . $u['last_name']);
     $pdo->prepare(
-        'INSERT INTO notifications (user_id, role_id, title, body, link)
-         SELECT a.id, ?, ?, ?, "pages/admin/adminUsersSellers.html?tab=pending"
+        "INSERT INTO notifications (user_id, role_id, title, body, link)
+         SELECT a.id, ?, ?, ?, 'pages/admin/adminUsersSellers.html?tab=pending'
          FROM users a
-         WHERE a.role_id = ? AND a.is_active = 1'
+         WHERE a.role_id = ? AND a.is_active = 1"
     )->execute([
         ROLE_ADMIN,
         'New Shop Application: ' . $shopName,
@@ -398,7 +398,7 @@ json_err('Unknown auth action', 404);
 
 function public_user(int $id, ?string $forceActiveRole = null): array {
     $pdo = db();
-    $sellerCol = has_seller_status_col($pdo) ? 'u.seller_status,' : '"none" AS seller_status,';
+    $sellerCol = has_seller_status_col($pdo) ? 'u.seller_status,' : "'none' AS seller_status,";
     $stmt = $pdo->prepare(
         "SELECT u.id, u.first_name, u.last_name, u.username, u.email, u.phone, u.role_id,
                 r.slug AS primary_role, r.name AS primary_role_name,

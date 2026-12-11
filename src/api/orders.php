@@ -21,9 +21,9 @@ $input  = body();
 if ($method === 'GET') {
   if ($role === 'admin') {
     $stmt = $pdo->prepare('
-      SELECT o.*, o.total AS price, CONCAT(u.first_name, " ", u.last_name) AS buyer_name,
+      SELECT o.*, o.total AS price, CONCAT(u.first_name, \' \', u.last_name) AS buyer_name,
              u.address AS buyer_address, o.delivery_address, d.rider_id, d.status AS delivery_status,
-             CONCAT(r.first_name, " ", r.last_name) AS rider_name
+             CONCAT(r.first_name, \' \', r.last_name) AS rider_name
       FROM orders o
       LEFT JOIN users u ON o.buyer_id = u.id
       LEFT JOIN deliveries d ON o.id = d.order_id
@@ -34,12 +34,12 @@ if ($method === 'GET') {
     $orders = $stmt->fetchAll(PDO::FETCH_ASSOC);
   } elseif ($role === 'seller') {
     $stmt = $pdo->prepare('
-      SELECT o.*, CONCAT(u.first_name, " ", u.last_name) AS buyer_name, u.address AS buyer_address,
+      SELECT o.*, CONCAT(u.first_name, \' \', u.last_name) AS buyer_name, u.address AS buyer_address,
              pm.name AS municipality_name, p.id AS product_id, p.name AS product_name, p.bg_gradient AS product_bg,
              (SELECT pi.image_url FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS product_image,
              oi.quantity, oi.unit_price AS item_price, COALESCE(oi.unit_price * oi.quantity, o.total) AS price,
              d.rider_id, d.status AS delivery_status, d.assigned_at, d.delivered_at,
-             TRIM(CONCAT(r.first_name, " ", r.last_name)) AS rider_name, r.phone AS rider_phone
+             TRIM(CONCAT(r.first_name, \' \', r.last_name)) AS rider_name, r.phone AS rider_phone
       FROM orders o
       LEFT JOIN users u ON o.buyer_id = u.id
       LEFT JOIN order_items oi ON o.id = oi.order_id
@@ -55,7 +55,7 @@ if ($method === 'GET') {
   } elseif ($role === 'buyer') {
     $stmt = $pdo->prepare('
       SELECT o.*, o.total AS price, d.rider_id, d.status AS delivery_status,
-             CONCAT(r.first_name, " ", r.last_name) AS rider_name
+             CONCAT(r.first_name, \' \', r.last_name) AS rider_name
       FROM orders o
       LEFT JOIN deliveries d ON o.id = d.order_id
       LEFT JOIN users r ON d.rider_id = r.id
@@ -85,7 +85,7 @@ if ($method === 'GET') {
     }
   } elseif ($role === 'rider') {
     $stmt = $pdo->prepare('
-      SELECT o.*, o.total AS price, CONCAT(u.first_name, " ", u.last_name) AS buyer_name,
+      SELECT o.*, o.total AS price, CONCAT(u.first_name, \' \', u.last_name) AS buyer_name,
              o.delivery_address AS buyer_address, COALESCE(o.contact_phone, u.phone) AS buyer_phone,
              d.status AS delivery_status
       FROM orders o
@@ -318,16 +318,16 @@ if ($method === 'PUT') {
 
   // Keep deliveries table in sync when status becomes out_for_delivery or delivered
   if ($status === 'out_for_delivery') {
-    $dStmt = $pdo->prepare('UPDATE deliveries SET status = "in_transit" WHERE order_id = ?');
+    $dStmt = $pdo->prepare("UPDATE deliveries SET status = 'in_transit' WHERE order_id = ?");
     $dStmt->execute([$order_id]);
     // If seller initiated handover, also notify the assigned rider
     if ($role === 'seller' && !empty($order['rider_id'])) {
       $ordRefR = $order['order_number'] ?: ('#' . $order_id);
-      $pdo->prepare('INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, "pages/riders/riderActiveDeliveries.html")')
+      $pdo->prepare("INSERT INTO notifications (user_id, role_id, title, body, link) VALUES (?, ?, ?, ?, 'pages/riders/riderActiveDeliveries.html')")
         ->execute([(int)$order['rider_id'], ROLE_RIDER, 'Handover Confirmed (' . $ordRefR . ')', 'Seller marked order ' . $ordRefR . ' as handed over (In Transit).']);
     }
   } elseif ($status === 'delivered') {
-    $dStmt = $pdo->prepare('UPDATE deliveries SET status = "delivered", delivered_at = NOW() WHERE order_id = ?');
+    $dStmt = $pdo->prepare("UPDATE deliveries SET status = 'delivered', delivered_at = NOW() WHERE order_id = ?");
     $dStmt->execute([$order_id]);
   }
 
@@ -363,10 +363,10 @@ if ($method === 'PUT') {
       if ($meta && ($meta['fulfillment'] ?? '') === 'rider') {
         $dest = trim((string)($meta['delivery_address'] ?? 'Laguna'));
         $pdo->prepare(
-          'INSERT INTO notifications (user_id, role_id, title, body, link)
-           SELECT u.id, ?, ?, ?, "pages/riders/riderAvailableOrders.html"
+          "INSERT INTO notifications (user_id, role_id, title, body, link)
+           SELECT u.id, ?, ?, ?, 'pages/riders/riderAvailableOrders.html'
            FROM users u
-           WHERE u.role_id = ? AND u.is_active = 1 AND u.is_available = 1'
+           WHERE u.role_id = ? AND u.is_active = 1 AND u.is_available = 1"
         )->execute([
           ROLE_RIDER,
           'New Delivery Available (' . $ordRef . ')',

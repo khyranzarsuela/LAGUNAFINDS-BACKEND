@@ -15,7 +15,7 @@ $input = body();
 
 // GET: Get seller's shop profile
 if ($method === 'GET') {
-  $stmt = db()->prepare('SELECT u.id, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS name, u.first_name, u.last_name, u.email, u.municipality_id, m.name AS municipality_name, u.shop_name, u.pickup_address, u.maker_story, u.phone FROM users u LEFT JOIN municipalities m ON u.municipality_id = m.id WHERE u.id = ?');
+  $stmt = db()->prepare("SELECT u.id, TRIM(CONCAT(u.first_name, ' ', u.last_name)) AS name, u.first_name, u.last_name, u.email, u.municipality_id, m.name AS municipality_name, u.shop_name, u.pickup_address, u.maker_story, u.phone FROM users u LEFT JOIN municipalities m ON u.municipality_id = m.id WHERE u.id = ?");
   $stmt->execute([$user_id]);
   $shop = $stmt->fetch(PDO::FETCH_ASSOC);
 

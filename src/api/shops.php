@@ -122,7 +122,7 @@ if ($muni !== '') {
     }
 }
 
-$sql = 'SELECT u.id, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS seller_name,
+$sql = "SELECT u.id, TRIM(CONCAT(u.first_name, ' ', u.last_name)) AS seller_name,
                u.shop_name, u.pickup_address, u.maker_story, u.municipality_id, u.created_at,
                m.name AS municipality_name, m.image_url AS municipality_image,
                (
@@ -133,7 +133,7 @@ $sql = 'SELECT u.id, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS seller_name
                  ORDER BY pi.is_primary DESC, p2.created_at DESC, pi.id ASC
                  LIMIT 1
                ) AS cover_image,
-               GROUP_CONCAT(DISTINCT c.name ORDER BY c.name SEPARATOR ",") AS categories,
+               GROUP_CONCAT(DISTINCT c.name ORDER BY c.name SEPARATOR ',') AS categories,
                COUNT(DISTINCT p.id) AS product_count,
                COALESCE(ROUND(AVG(r.rating), 1), 0) AS avg_rating,
                COUNT(DISTINCT r.id) AS review_count
@@ -142,9 +142,9 @@ $sql = 'SELECT u.id, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS seller_name
         LEFT JOIN products p ON p.seller_id = u.id AND p.is_active = 1 AND p.deleted_at IS NULL
         LEFT JOIN categories c ON c.id = p.category_id
         LEFT JOIN reviews r ON r.product_id = p.id
-        WHERE ' . implode(' AND ', $where) . '
+        WHERE " . implode(' AND ', $where) . "
         GROUP BY u.id
-        ORDER BY product_count DESC, u.shop_name ASC';
+        ORDER BY product_count DESC, u.shop_name ASC";
 
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);

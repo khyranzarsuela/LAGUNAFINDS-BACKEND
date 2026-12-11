@@ -18,7 +18,7 @@ function build_cart_response(PDO $pdo, int $userId): array {
                 p.name, p.price, p.stock, p.is_active, p.bg_gradient,
                 (SELECT pi.image_url FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS image_url,
                 m.name AS municipality_name,
-                u.shop_name, TRIM(CONCAT(u.first_name, " ", u.last_name)) AS seller_name
+                u.shop_name, TRIM(CONCAT(u.first_name, \' \', u.last_name)) AS seller_name
          FROM cart_items ci
          INNER JOIN products p ON p.id = ci.product_id
          INNER JOIN municipalities m ON m.id = p.municipality_id

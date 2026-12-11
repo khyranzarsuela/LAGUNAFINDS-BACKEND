@@ -17,8 +17,8 @@ if ($method === 'GET') {
     $totalUsers    = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
     $totalProducts = (int)$pdo->query('SELECT COUNT(*) FROM products WHERE deleted_at IS NULL')->fetchColumn();
     $totalOrders   = (int)$pdo->query('SELECT COUNT(*) FROM orders')->fetchColumn();
-    $pendingOrders = (int)$pdo->query('SELECT COUNT(*) FROM orders WHERE status = "pending"')->fetchColumn();
-    $totalRevenue  = (float)$pdo->query('SELECT COALESCE(SUM(total), 0) FROM orders WHERE status <> "cancelled"')->fetchColumn();
+    $pendingOrders = (int)$pdo->query("SELECT COUNT(*) FROM orders WHERE status = 'pending'")->fetchColumn();
+    $totalRevenue  = (float)$pdo->query("SELECT COALESCE(SUM(total), 0) FROM orders WHERE status <> 'cancelled'")->fetchColumn();
 
     // Top municipalities by sales (via vw_municipality_sales)
     $topMuniRows = $pdo->query(
@@ -54,8 +54,8 @@ if ($method === 'GET') {
         $hasApproval = false;
     }
     $hasSellerStatus = has_seller_status_col($pdo);
-    $approvalCol     = $hasApproval ? 'u.approval_status,' : '"approved" AS approval_status,';
-    $sellerStatusCol = $hasSellerStatus ? 'u.seller_status,' : '"none" AS seller_status,';
+    $approvalCol     = $hasApproval ? 'u.approval_status,' : "'approved' AS approval_status,";
+    $sellerStatusCol = $hasSellerStatus ? 'u.seller_status,' : "'none' AS seller_status,";
 
     // Users list
     $users = $pdo->query(

@@ -368,6 +368,8 @@ function db(): PDO {
             DB_PASS,
             $opts
         );
+        // Disable ANSI_QUOTES per session (enabled by default on Aiven MySQL 8) for compatibility
+        $pdo->exec("SET SESSION sql_mode = REPLACE(@@sql_mode, 'ANSI_QUOTES', '')");
     }
     return $pdo;
 }
@@ -406,7 +408,7 @@ function current_user(bool $refresh = false): ?array {
     if ($refresh || $cachedUid !== (int)$uid) {
         $cachedUid = (int)$uid;
         $pdo = db();
-        $sellerCol = has_seller_status_col($pdo) ? 'u.seller_status,' : '"none" AS seller_status,';
+        $sellerCol = has_seller_status_col($pdo) ? 'u.seller_status,' : "'none' AS seller_status,";
         $stmt = $pdo->prepare(
             "SELECT u.id, u.first_name, u.last_name, u.username, u.email, u.role_id,
                     r.slug AS primary_role, r.name AS primary_role_name,
